@@ -17,6 +17,8 @@ mod model;
 #[cfg(test)]
 mod nemochonk_delta;
 #[cfg(test)]
+mod nemochonk_residual;
+#[cfg(test)]
 mod nemochonk_router;
 mod pool;
 mod quant;
