@@ -15,6 +15,8 @@ mod json;
 mod kernels;
 mod model;
 #[cfg(test)]
+mod nemochonk_attention;
+#[cfg(test)]
 mod nemochonk_delta;
 #[cfg(test)]
 mod nemochonk_residual;
