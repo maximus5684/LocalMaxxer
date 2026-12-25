@@ -157,3 +157,15 @@ On the tested AVX2/FMA host this reports 19 rows of 260 finite logits, one
 vector after each supplied token, using one CPU thread and F32 K/V. Use
 position and token ID together when comparing local outputs. This command
 does not run LocalMaxxer or establish parity by itself.
+
+Compare a candidate against the independent reference at a tolerance fixed
+before running the candidate (default absolute error `0.0001`):
+
+```sh
+python3 scripts/nemochonk-parity/compare.py "$fixture_dir/reference.json" \
+    "$fixture_dir/candidate.json"
+```
+
+This checks row identities and dimensions before scoring every logit. The
+argmax check covers positions where the reference's two leading logits
+are separated by more than twice the numerical tolerance.
