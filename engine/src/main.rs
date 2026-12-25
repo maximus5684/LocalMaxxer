@@ -22,6 +22,8 @@ mod nemochonk_delta;
 mod nemochonk_residual;
 #[cfg(test)]
 mod nemochonk_router;
+#[cfg(test)]
+mod nemochonk_weights;
 mod pool;
 mod quant;
 mod runtime;
