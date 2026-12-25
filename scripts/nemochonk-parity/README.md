@@ -169,3 +169,8 @@ python3 scripts/nemochonk-parity/compare.py "$fixture_dir/reference.json" \
 This checks row identities and dimensions before scoring every logit. The
 argmax check covers positions where the reference's two leading logits
 are separated by more than twice the numerical tolerance.
+
+Use `generate.py --recurrent-groups 2` to create a second, diagnostic
+fixture for the packed recurrent head order. Generate new oracle logits for
+it using the same numeric command; do not compare with the one-group goldens.
+The reference GGUF recipe for one group and its existing checksum are unchanged.

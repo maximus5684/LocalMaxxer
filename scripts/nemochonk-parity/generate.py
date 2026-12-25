@@ -16,7 +16,6 @@ HEAD_WIDTH = 64
 INDEX_HEADS = 2
 INDEX_WIDTH = 128
 TOP_K = 2
-GROUPS = 1
 STATE = 128
 VALUE = 64
 UPDATES = 3
@@ -57,7 +56,7 @@ def vocabulary():
     return ["<unk>", "<s>", "</s>"] + [chr(by_byte[b]) for b in range(256)] + ["ab"]
 
 
-def build():
+def build(groups=1):
     tokens = vocabulary()
     fields = [
         ("general.architecture", 8, "nemochonk"),
@@ -89,10 +88,10 @@ def build():
         ("expert_gating_func", 4, 2),
         ("moe_latent_size", 4, LATENT),
         ("ssm.conv_kernel", 4, CONV),
-        ("ssm.group_count", 4, GROUPS),
+        ("ssm.group_count", 4, groups),
         ("ssm.state_size", 4, STATE),
-        ("ssm.time_step_rank", 4, GROUPS),
-        ("ssm.inner_size", 4, VALUE * GROUPS),
+        ("ssm.time_step_rank", 4, groups),
+        ("ssm.inner_size", 4, VALUE * groups),
         ("router_bias_space", 8, "score"),
         ("hyper_connection.count", 4, STREAMS),
         ("vocab_size", 4, len(tokens)),
@@ -129,17 +128,17 @@ def build():
         add(prefix + "attn_norm.weight", E)
         streams(prefix + "hc_attn")
         if block < 3:
-            d, v = STATE * GROUPS, VALUE * GROUPS
+            d, v = STATE * groups, VALUE * groups
             add(prefix + "attn_q.weight", E, d)
             add(prefix + "attn_k.weight", E, d * UPDATES)
             add(prefix + "attn_v.weight", E, v * UPDATES)
             add(prefix + "attn_output.weight", v, E)
             add(prefix + "attn_gate.weight", E, v)
             add(prefix + "ssm_conv1d.weight", CONV, d + UPDATES * (d + v))
-            add(prefix + "ssm_alpha.weight", E, GROUPS)
-            add(prefix + "ssm_beta.weight", E, GROUPS * UPDATES)
-            add(prefix + "ssm_a.weight", GROUPS)
-            add(prefix + "ssm_dt.bias", GROUPS)
+            add(prefix + "ssm_alpha.weight", E, groups)
+            add(prefix + "ssm_beta.weight", E, groups * UPDATES)
+            add(prefix + "ssm_a.weight", groups)
+            add(prefix + "ssm_dt.bias", groups)
             add(prefix + "ssm_norm.weight", v)
         else:
             add(prefix + "attn_q.weight", E, HEADS * HEAD_WIDTH)
@@ -209,9 +208,10 @@ def tensor_data(name, dims):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
+    parser.add_argument("--recurrent-groups", type=int, choices=(1, 2), default=1)
     parser.add_argument("--check", action="store_true", help="compare an existing fixture byte-for-byte")
     args = parser.parse_args()
-    expected = build()
+    expected = build(args.recurrent_groups)
     try:
         if args.check:
             if (not args.path.is_file() or args.path.stat().st_size != len(expected)
