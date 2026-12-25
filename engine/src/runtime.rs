@@ -11,11 +11,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Engine {
+    family: EngineFamily,
+    pub tok: tokenizer::Tokenizer,
+    pub turbo: bool,
+}
+
+enum EngineFamily {
+    Legacy(LegacyEngine),
+    Nano(NanoEngine),
+}
+
+struct LegacyEngine {
     pub model: Arc<model::Model>,
     pub gpu: std::sync::Mutex<Option<GpuState>>,
-    pub tok: tokenizer::Tokenizer,
     usage_path: PathBuf,
-    pub turbo: bool,
+}
+
+struct NanoEngine {
+    path: PathBuf,
+    context: usize,
+    sequence: std::sync::Mutex<NanoSequence>,
+    stops: Vec<u32>,
+    think_start: u32,
+    think_end: u32,
+}
+
+struct NanoSequence {
+    session: crate::nemochonk::Session,
+    fresh: bool,
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -41,7 +64,20 @@ fn write_usage(path: &Path, n_layer: usize, n_expert: usize, v: &[f32]) {
 }
 
 impl Engine {
-    pub fn save_usage(&self) {
+    fn legacy(&self) -> Option<&LegacyEngine> {
+        match &self.family {
+            EngineFamily::Legacy(e) => Some(e),
+            EngineFamily::Nano(_) => None,
+        }
+    }
+
+    pub fn is_nano(&self) -> bool {
+        matches!(self.family, EngineFamily::Nano(_))
+    }
+}
+
+impl LegacyEngine {
+    fn save_usage(&self) {
         let snapshot = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage());
         if let Some((nl, ne, v)) = snapshot {
             write_usage(&self.usage_path, nl, ne, &v);
@@ -49,7 +85,7 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
+impl Drop for LegacyEngine {
     fn drop(&mut self) {
         let snapshot = self.gpu.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage());
         if let Some((nl, ne, v)) = snapshot {
@@ -69,6 +105,7 @@ impl Drop for Warming {
 }
 
 pub fn start_ram_warm(e: &Engine) {
+    let Some(e) = e.legacy() else { return };
     let mut gpu = e.gpu.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(st) = gpu.as_mut() {
         st.model.start_warm_reported();
@@ -81,7 +118,8 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
     let mut total = 0;
     loop {
         let Some(e) = engine.upgrade() else { return };
-        let mut gpu = e.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(legacy) = e.legacy() else { return };
+        let mut gpu = legacy.gpu.lock().unwrap_or_else(|p| p.into_inner());
         let Some(st) = gpu.as_mut() else { return };
         let filled = st.model.warm_step(24).unwrap_or(0);
         total += filled;
@@ -304,6 +342,9 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
         vs.sort_by_key(|v| (Some(v.id) != prefer, std::cmp::Reverse(v.quality)));
         dirs.extend(vs.iter().map(|v| root.join(v.dir)));
     }
+    if id == crate::catalog::NANO_ID {
+        dirs.push(root.join(crate::catalog::NANO_DIR));
+    }
     dirs.push(root.clone());
     if let Ok(rd) = std::fs::read_dir(&root) {
         dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
@@ -318,7 +359,8 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
                 continue;
             }
             if let Ok(m) = gguf::Model::open(&f) {
-                if m.missing.is_empty() && m.shards.iter().all(|s| s.complete) {
+                if m.missing.is_empty() && m.shards.iter().all(|s| s.complete)
+                    && (id != crate::catalog::NANO_ID || m.shards.first().is_some_and(|s| s.str("general.architecture") == Some("nemochonk"))) {
                     return Some(f);
                 }
             }
@@ -336,13 +378,32 @@ pub fn drafter_dir(id: &str) -> Option<PathBuf> {
 }
 
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
+    let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
+    let used = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|dir| {
+        if id == crate::catalog::NANO_ID && dir == crate::catalog::NANO_DIR {
+            Some(crate::catalog::NANO_VARIANT.to_string())
+        } else {
+            crate::catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| m.variants.iter().find(|v| v.dir == dir)).map(|v| v.id.to_string())
+        }
+    });
+    ipc::log("info", format!("loading {}", path.display()));
+    let header = gguf::Gguf::open(&path)?;
+    if header.str("general.architecture") == Some("nemochonk") {
+        if crate::catalog::MODELS.iter().any(|m| m.id == id) {
+            return Err("NemoChonk GGUF is in another catalog model's folder".into());
+        }
+        let engine = open_nano(&path, &header, context)?;
+        ipc::log("info", "NemoChonk native CPU text model loaded");
+        return Ok((engine, used));
+    }
+    if id == crate::catalog::NANO_ID {
+        return Err("NemoChonk catalog model requires a nemochonk GGUF".into());
+    }
     let tdir = if turbo { drafter_dir(id) } else { None };
     let mut active = false;
-    let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
-    let used = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).and_then(|dir| crate::catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| m.variants.iter().find(|v| v.dir == dir)).map(|v| v.id.to_string()));
-    ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
-    let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&path)?)?;
+    let tok = tokenizer::Tokenizer::from_gguf(&header)?;
+    drop(header);
     let model = Arc::new(model::Model::load(Path::new(&path), threads)?);
     let gpu = if std::env::var("LMX_CPU").is_ok() {
         None
@@ -392,7 +453,70 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             None => None,
         }
     };
-    Ok((Engine { model, gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active }, used))
+    Ok((Engine { family: EngineFamily::Legacy(LegacyEngine { model, gpu: std::sync::Mutex::new(gpu), usage_path }), tok, turbo: active }, used))
+}
+
+fn open_nano(path: &Path, header: &gguf::Gguf, context: usize) -> Result<Engine, String> {
+    let tok = tokenizer::Tokenizer::from_gguf(header)?;
+    if tok.style != tokenizer::ChatStyle::NemoChonk {
+        return Err("NemoChonk requires the supported Tekken chat template".into());
+    }
+    // Validate all required delimiters and the BOS/EOS contract at load.
+    tokenizer::chat_prompt(&tok, &[ChatMessage::new("user", "")], Effort::Low)?;
+    let think_start = tok.special("[THINK]").ok_or("NemoChonk THINK token missing")?;
+    let think_end = tok.special("[/THINK]").ok_or("NemoChonk THINK end token missing")?;
+    let mut stops = vec![tok.eos];
+    for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+        if let Some(id) = header.u64(key) {
+            if id >= tok.vocab_size() as u64 {
+                return Err(format!("{key} outside NemoChonk vocabulary"));
+            }
+            stops.push(id as u32);
+        }
+    }
+    stops.extend(["[EOT]", "[END_OF_TURN]", "<|eot_id|>"].iter().filter_map(|s| tok.special(s)));
+    let session = crate::nemochonk::Session::open(path, context)?;
+    if session.n_vocab() != tok.vocab_size() {
+        return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
+    }
+    let family = EngineFamily::Nano(NanoEngine {
+        path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(NanoSequence { session, fresh: true }), stops, think_start, think_end,
+    });
+    Ok(Engine { family, tok, turbo: false })
+}
+
+pub fn validate_nano_request(msg: &Json) -> Result<(), String> {
+    if !matches!(msg.str_of("effort").and_then(Effort::parse), Some(Effort::Low | Effort::High | Effort::XHigh)) {
+        return Err("NemoChonk requires effort low, high or xhigh (max); Off is unsupported".into());
+    }
+    let nonempty = |obj: &Json, key: &str| obj.get(key).is_some_and(|v| {
+        !matches!(v, Json::Null | Json::Bool(false)) && !v.as_arr().is_some_and(|a| a.is_empty())
+    });
+    if ["agent", "tools", "images", "mtp"].iter().any(|k| nonempty(msg, k)) {
+        return Err("NemoChonk supports text chat only; tools, vision and MTP are unavailable".into());
+    }
+    if let Some(messages) = msg.get("messages") {
+        let arr = messages.as_arr().ok_or("NemoChonk messages must be an array")?;
+        for m in arr {
+            if !matches!(m.str_of("role"), Some("user" | "assistant" | "system")) || nonempty(m, "images") || nonempty(m, "tool_calls") {
+                return Err("NemoChonk supports only user, assistant and system text messages".into());
+            }
+            if m.str_of("content").is_none() || m.get("reasoning").is_some_and(|v| !matches!(v, Json::Null) && v.as_str().is_none()) {
+                return Err("NemoChonk message content and reasoning must be text".into());
+            }
+        }
+    }
+    if msg.get("prompt").is_some_and(|v| v.as_str().is_none()) {
+        return Err("NemoChonk prompt must be text".into());
+    }
+    for key in ["max_tokens", "think_limit"] {
+        if let Some(v) = msg.get(key) {
+            if !v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < usize::MAX as f64) {
+                return Err(format!("NemoChonk {key} must be a nonnegative integer"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
@@ -480,6 +604,7 @@ fn seen_before(all: &[u32], most: usize) -> Vec<u32> {
 
 fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &AtomicBool, base_len: usize) -> Result<Turn, String> {
     let tok = &engine.tok;
+    let engine = engine.legacy().ok_or("NemoChonk requires its native generation path")?;
     let start = Instant::now();
     let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let room = gpu_guard.as_ref().map(|st| st.model.max_t.saturating_sub(ids.len() + 8)).unwrap_or(usize::MAX);
@@ -724,16 +849,133 @@ fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
         .set("prefilled_tokens", t.reused)
 }
 
+enum NanoEvent<'a> {
+    Start(usize),
+    Token { text: &'a str, think: bool, think_done: bool },
+}
+
+fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<Turn, String> {
+    let EngineFamily::Nano(nano) = &engine.family else { return Err("NemoChonk engine expected".into()) };
+    if params.effort == Effort::Off {
+        return Err("NemoChonk requires Low, High or Max reasoning; Off is unsupported".into());
+    }
+    let tok = &engine.tok;
+    let ids = tokenizer::chat_prompt(tok, messages, params.effort)?;
+    if ids.is_empty() || ids.len() > nano.context {
+        return Err(format!("NemoChonk prompt has {} tokens, context capacity is {}", ids.len(), nano.context));
+    }
+    let room = nano.context - ids.len();
+    let max_tokens = params.max_tokens.min(room);
+    let mut sequence = nano.sequence.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    emit(NanoEvent::Start(ids.len()));
+    let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
+    if turn.cancelled || max_tokens == 0 {
+        turn.full = !turn.cancelled && room == 0 && params.max_tokens > 0;
+        return Ok(turn);
+    }
+    // Retain the mapped weights while loaded. Since Session has no reset API,
+    // replace every consumed sequence before starting the next turn.
+    if !sequence.fresh {
+        sequence.session = crate::nemochonk::Session::open(&nano.path, nano.context)?;
+    }
+    sequence.fresh = false;
+    let session = &mut sequence.session;
+    if session.n_vocab() != tok.vocab_size() {
+        return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
+    }
+    let mut logits = Vec::new();
+    for t in ids {
+        if cancel.load(Ordering::Relaxed) {
+            turn.cancelled = true;
+            return Ok(turn);
+        }
+        logits = session.step(t)?;
+    }
+    turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let first = Instant::now();
+    let mut rng = start.elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
+    let mut decoder = StreamDecoder::default();
+    let mut thinking = false;
+    let mut think_n = 0;
+    while turn.n < max_tokens {
+        if cancel.load(Ordering::Relaxed) {
+            turn.cancelled = true;
+            break;
+        }
+        let t = if thinking && params.think_limit > 0 && think_n >= params.think_limit {
+            nano.think_end
+        } else {
+            model::sample(&logits, params.temp, params.top_k, params.top_p, &mut rng)
+        };
+        if nano.stops.contains(&t) {
+            break;
+        }
+        turn.n += 1;
+        if t == nano.think_start {
+            thinking = true;
+            decoder = StreamDecoder::default();
+            emit(NanoEvent::Token { text: "", think: true, think_done: false });
+        } else if t == nano.think_end {
+            emit(NanoEvent::Token { text: "", think: true, think_done: true });
+            thinking = false;
+            decoder = StreamDecoder::default();
+        } else {
+            let piece = decoder.push(tok, t);
+            if thinking {
+                turn.reasoning.push_str(&piece);
+                think_n += 1;
+            } else {
+                turn.text.push_str(&piece);
+            }
+            emit(NanoEvent::Token { text: &piece, think: thinking, think_done: false });
+        }
+        if turn.n < max_tokens && !cancel.load(Ordering::Relaxed) {
+            logits = session.step(t)?;
+        }
+    }
+    turn.cancelled |= cancel.load(Ordering::Relaxed);
+    turn.full = !turn.cancelled && turn.n == room && room < params.max_tokens;
+    turn.secs = first.elapsed().as_secs_f64();
+    Ok(turn)
+}
+
+pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_tokens: usize, effort: &str) -> Result<(), String> {
+    use std::io::Write;
+    let effort = Effort::parse(effort).filter(|e| *e != Effort::Off).ok_or("NemoChonk requires low, high or xhigh (max) reasoning")?;
+    if std::env::var_os("LMX_MTP").is_some() {
+        return Err("NemoChonk MTP is unsupported".into());
+    }
+    let limit = header.u64("nemochonk.context_length").and_then(|n| usize::try_from(n).ok()).ok_or("NemoChonk context length missing")?;
+    let context = std::env::var("LMX_CTX").ok().map(|s| s.parse::<usize>()).transpose().map_err(|_| "invalid LMX_CTX")?.unwrap_or(limit.min(32768));
+    let engine = open_nano(path, header, context)?;
+    let params = GenParams::for_effort(effort, max_tokens);
+    let turn = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
+        NanoEvent::Start(n) => eprintln!("NemoChonk CPU prompt: {n} tokens"),
+        NanoEvent::Token { text, think, .. } => {
+            if think {
+                eprint!("{text}");
+            } else {
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+    })?;
+    eprintln!("\ngenerated {} tokens in {:.1}s (CPU)", turn.n, turn.secs);
+    Ok(())
+}
+
 pub static PRIME_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, String> {
+    let Some(legacy) = engine.legacy() else { return Ok(false) };
     let mut base = vec![ChatMessage::new("system", tools::STATIC_PROMPT)];
     if video {
         base.push(ChatMessage::new("system", tools::VIDEO_SKILL));
     }
     let ids = tokenizer::chat_prompt_full(&engine.tok, &base, effort, Some(&tools::schema()), false)?;
     PRIME_STOP.store(false, Ordering::Relaxed);
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = legacy.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return Ok(false) };
     if st.has_base(&ids) || PRIME_STOP.load(Ordering::Relaxed) {
         return Ok(false);
@@ -754,6 +996,17 @@ pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, Strin
 
 pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
+    if engine.is_nano() {
+        let result = nano_turn(&engine, &messages, &params, &cancel, |event| match event {
+            NanoEvent::Start(n) => ipc::send(&Json::obj().set("type", "gen_start").set("id", &id).set("prompt_tokens", n).set("prefilled_tokens", 0)),
+            NanoEvent::Token { text, think, think_done } => ipc::send(&Json::obj().set("type", "tokens").set("id", &id).set("text", text).set("count", 1).set("think", think).set("think_done", think_done)),
+        });
+        match result {
+            Ok(t) => ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms))),
+            Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
+        }
+        return;
+    }
     let ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
         Ok(ids) => ids,
         Err(e) => {
@@ -959,6 +1212,7 @@ impl PcSession {
 static PRIME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Effort) -> Result<(usize, usize), String> {
+    let legacy = engine.legacy().ok_or("NemoChonk does not support PC tools")?;
     let seq = PRIME_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     PRIME_STOP.store(false, Ordering::SeqCst);
     let t0 = Instant::now();
@@ -976,7 +1230,7 @@ pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Eff
     };
     let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let ids = &a[..n];    let stop = || PRIME_STOP.load(Ordering::SeqCst) || PRIME_SEQ.load(Ordering::SeqCst) != seq;
-    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = legacy.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return Ok((0, 0)) };
     if stop() {
         return Ok((0, n));
@@ -1010,6 +1264,10 @@ fn claims_done(text: &str) -> bool {
     !t.ends_with('?') && ["done", "opened", "typed", "clicked", "pressed", "created", "started", "launched", "closed", "saved", "added", "moved", "searched", "navigated", "switched", "went to", "i've ", "i have ", "is open", "is now", "are now", "now open", "completed", "finished"].iter().any(|w| t.contains(w))
 }
 pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, cfg: tools::AgentCfg, rx: std::sync::mpsc::Receiver<AgentMsg>) {
+    if engine.is_nano() {
+        ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", "NemoChonk supports text chat only; tools are unavailable"));
+        return;
+    }
     let _perf = crate::os::perf_hold();
     let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema() };
     let video_skill = !cfg.pc && (cfg.video || tools::wants_video(&messages));

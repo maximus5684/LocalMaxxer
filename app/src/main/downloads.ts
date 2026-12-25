@@ -23,7 +23,19 @@ export interface VariantSpec {
   files: FileSpec[];
 }
 
+export const NANO_VARIANT: VariantSpec = {
+  model: 'nemochonk-nano-95b-a7b',
+  id: 'q2_k',
+  label: 'Q2_K · 2-bit',
+  note: '44.2 GB · CPU text chat · 64 GB RAM recommended',
+  repo: 'ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF',
+  revision: 'f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b',
+  dir: 'ggml-org-Q2_K',
+  files: [{ path: 'NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf', bytes: 44222280096, sha256: '20c1720df89bcddcb00ffb9b27f99baa6473c96080219cee432451ac79b90505' }],
+};
+
 export const VARIANTS: VariantSpec[] = [
+  NANO_VARIANT,
   {
     model: 'qwen4-35b-a3b',
     id: 'q4_k_m',
@@ -193,12 +205,13 @@ export class Downloads extends EventEmitter {
   }
 
   all(): VariantSpec[] {
-    return [...VARIANTS, ...this.extras().filter((e) => !VARIANTS.some((x) => x.model === e.model && x.id === e.id))];
+    return [...VARIANTS, ...this.extras().filter((e) => !VARIANTS.some((x) => x.model === e.model && x.id === e.id) && !(e.model === NANO_VARIANT.model && e.dir === NANO_VARIANT.dir))];
   }
 
   register(v: VariantSpec): void {
     if (!/^[A-Za-z0-9._-]+$/.test(v.model) || !/^[A-Za-z0-9._-]+$/.test(v.id) || !/^[A-Za-z0-9._-]+$/.test(v.dir)) throw new Error('bad variant name');
     if (VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
+    if (v.model === NANO_VARIANT.model && v.dir === NANO_VARIANT.dir) throw new Error('The NemoChonk Q2_K directory is reserved for the pinned download');
     const list = this.extras();
     const i = list.findIndex((x) => x.model === v.model && x.id === v.id);
     if (i >= 0) list[i] = v;

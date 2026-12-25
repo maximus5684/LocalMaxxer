@@ -98,6 +98,93 @@ pub const MODELS: &[ModelSpec] = &[
     },
 ];
 
+pub const NANO_ID: &str = "nemochonk-nano-95b-a7b";
+pub const NANO_VARIANT: &str = "q2_k";
+pub const NANO_DIR: &str = "ggml-org-Q2_K";
+pub const NANO_BYTES: u64 = 44222280096;
+
+// The legacy tuner estimates GPU expert-cache performance. Nano is a CPU
+// text trunk, so offer it explicitly without ranking it by those estimates.
+pub fn app_recommend(hw: &crate::hw::HwReport, bench: Option<&crate::hw::BenchReport>) -> crate::json::Json {
+    use crate::json::Json;
+    let mut plan = crate::tuner::recommend(hw, bench);
+    let fits = hw.ram.total_bytes >= 60 * (1u64 << 30);
+    // Eight SDSA layers keep F32 keys, values and index keys (256+256+128
+    // floats per token); leave 8 GiB for the OS and other runtime storage.
+    let cache_bytes_per_token = 8 * (256 + 256 + 128) * 4;
+    let room = hw.ram.total_bytes.saturating_sub(NANO_BYTES + (8u64 << 30));
+    let max_context = [4096u64, 8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576]
+        .into_iter().filter(|n| *n <= room / cache_bytes_per_token).max().unwrap_or(4096);
+    let nano = Json::obj()
+        .set("id", NANO_ID)
+        .set("arch", "nemochonk")
+        .set("name", "NemoChonk Nano 95B-A7B Preview")
+        .set("short", "NemoChonk Nano")
+        .set("maker", "ggml-org (GGUF)")
+        .set("released", "Preview")
+        .set("context", "1M tokens")
+        .set("blurb", "Native CPU text chat with Low, High and Max reasoning. Q2_K weights require a large RAM budget.")
+        .set("aa_index", Option::<f64>::None)
+        .set("available_in", "Preview")
+        .set("runs", true)
+        .set("tools", false)
+        .set("vision", false)
+        .set("mtp", false)
+        .set("turbo", false)
+        .set("fits", fits)
+        .set("best", false)
+        .set("fastest", false)
+        .set("context_max_model", 1u64 << 20)
+        .set("context_max", max_context)
+        .set("kv_kb_per_token", cache_bytes_per_token as f64 / 1024.0)
+        .set("variants", vec![Json::obj()
+            .set("id", NANO_VARIANT)
+            .set("label", "Q2_K · 2-bit")
+            .set("download_gb", NANO_BYTES as f64 / 1e9)
+            .set("fits", fits)
+            .set("tok_s", Option::<f64>::None)]);
+    if let Json::Obj(fields) = &mut plan {
+        if let Some((_, Json::Arr(models))) = fields.iter_mut().find(|(key, _)| key == "models") {
+            models.push(nano);
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::{self, ram::RamInfo};
+
+    #[test]
+    fn nano_is_an_optional_cpu_text_model() {
+        for (ram_gib, fits) in [(32, false), (64, true)] {
+            let bytes = ram_gib * (1u64 << 30);
+            let hw = hw::HwReport {
+                cpu: hw::cpu::probe(),
+                ram: RamInfo { total_bytes: bytes, installed_bytes: bytes, avail_bytes: bytes, modules: Vec::new() },
+                gpus: Vec::new(),
+                gpu_error: None,
+            };
+            let legacy = crate::tuner::recommend(&hw, None);
+            let plan = app_recommend(&hw, None);
+            let models = plan.get("models").unwrap().as_arr().unwrap();
+            assert_eq!(&models[..models.len() - 1], legacy.get("models").unwrap().as_arr().unwrap());
+            let nano = models.last().unwrap();
+            assert_eq!(nano.str_of("id"), Some(NANO_ID));
+            assert_eq!(nano.bool_of("fits"), Some(fits));
+            assert_eq!(nano.bool_of("runs"), Some(true));
+            for key in ["best", "fastest", "tools", "vision", "mtp", "turbo"] {
+                assert_eq!(nano.bool_of(key), Some(false));
+            }
+            assert!(nano.get("plan").is_none());
+            let variant = &nano.get("variants").unwrap().as_arr().unwrap()[0];
+            assert_eq!(variant.str_of("id"), Some(NANO_VARIANT));
+            assert_eq!(variant.num_of("download_gb"), Some(NANO_BYTES as f64 / 1e9));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Pack {
     pub id: &'static str,
