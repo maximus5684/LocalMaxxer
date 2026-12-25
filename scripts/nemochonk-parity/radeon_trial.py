@@ -249,7 +249,7 @@ def common(name, trial_id, cgroupns='private'):
     return ['--name', name, '--label', f'{LABEL}={trial_id}', '--pull=never', '--network=none',
             '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--restart=no',
             f'--cgroupns={cgroupns}', '--pids-limit=128', '--log-driver=local', '--log-opt=max-size=16m',
-            '--log-opt=max-file=1', '--ulimit=fsize=16777216:16777216']
+            '--log-opt=max-file=1', '--log-opt=compress=false', '--ulimit=fsize=16777216:16777216']
 
 
 def diagnostic():
