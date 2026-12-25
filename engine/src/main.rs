@@ -169,18 +169,24 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     }
     unload(&mut lock(state));
     image::ACTIVE.store(false, Ordering::SeqCst);
-    let prefer = {
+    let prefer = variant.map(str::to_string).or_else(|| {
+        if id == catalog::NANO_ID {
+            return Some(catalog::NANO_VARIANT.to_string());
+        }
+        let spec = catalog::MODELS.iter().find(|m| m.id == id)?;
         let h = ensure_hw(state);
         let bench = lock(state).bench.clone();
         let b = tuner::Budget::from(&h, bench.as_ref());
-        variant.map(|v| v.to_string()).or_else(|| catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| tuner::best_plan(m, &b)).map(|p| p.pack_id.to_string()))
-    };
+        tuner::best_plan(spec, &b).map(|p| p.pack_id.to_string())
+    });
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
     let engine = Arc::new(engine);
-    let weak = Arc::downgrade(&engine);
-    runtime::start_ram_warm(&engine);
-    runtime::WARMING.store(true, Ordering::Relaxed);
-    std::thread::spawn(move || runtime::warm(weak));
+    if !engine.is_nano() {
+        let weak = Arc::downgrade(&engine);
+        runtime::start_ram_warm(&engine);
+        runtime::WARMING.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || runtime::warm(weak));
+    }
     let mut s = lock(state);
     s.model = Some(LoadedModel { id: id.to_string(), variant: used, context, turbo, since: Instant::now(), engine });
     s.last_activity = Instant::now();
@@ -206,7 +212,7 @@ fn handle(msg: Json, state: &Shared) {
     let id = msg.str_of("id").map(str::to_string);
     match typ.as_str() {
         "hello" => {
-            let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).collect();
+            let downloaded: Vec<Json> = catalog::MODELS.iter().map(|m| m.id).chain(Some(catalog::NANO_ID)).filter(|id| runtime::find_model_file(id).is_some()).map(Json::from).collect();
             ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
             ipc::send(&model_state(&lock(state), "status"));
         }
@@ -222,7 +228,7 @@ fn handle(msg: Json, state: &Shared) {
                         .set("type", "probe_result")
                         .set("id", id.as_deref())
                         .set("hw", h.to_json())
-                        .set("plan", tuner::recommend(&h, bench.as_ref())),
+                        .set("plan", catalog::app_recommend(&h, bench.as_ref())),
                 );
             });
         }
@@ -253,7 +259,7 @@ fn handle(msg: Json, state: &Shared) {
                         .set("type", "bench_result")
                         .set("id", id.as_deref())
                         .set("bench", b.to_json())
-                        .set("plan", tuner::recommend(&h, Some(&b))),
+                        .set("plan", catalog::app_recommend(&h, Some(&b))),
                 );
             });
         }
@@ -261,7 +267,7 @@ fn handle(msg: Json, state: &Shared) {
         "recommend" => {
             let h = ensure_hw(state);
             let bench = lock(state).bench.clone();
-            ipc::send(&Json::obj().set("type", "plan").set("id", id.as_deref()).set("plan", tuner::recommend(&h, bench.as_ref())));
+            ipc::send(&Json::obj().set("type", "plan").set("id", id.as_deref()).set("plan", catalog::app_recommend(&h, bench.as_ref())));
         }
 
         "config" => {
@@ -474,11 +480,17 @@ fn handle(msg: Json, state: &Shared) {
             let cancel = Arc::new(AtomicBool::new(false));
             let wanted = msg.str_of("model").map(str::to_string);
             let want_variant = msg.str_of("variant").map(str::to_string);
+            if wanted.as_deref() == Some(catalog::NANO_ID) {
+                if let Err(problem) = runtime::validate_nano_request(&msg) {
+                    ipc::send(&error(Some(&gid), problem));
+                    return;
+                }
+            }
             let mismatch = {
                 let s = lock(state);
                 match (&s.model, &wanted) {
                     (None, _) => true,
-                    (Some(m), Some(w)) => &m.id != w || (want_variant.is_some() && m.variant != want_variant),
+                    (Some(m), Some(w)) => &m.id != w || (want_variant.is_some() && m.variant != want_variant) || (m.engine.is_nano() && msg.get("context").is_some() && m.context != context_of(&msg)),
                     _ => false,
                 }
             };
@@ -499,6 +511,13 @@ fn handle(msg: Json, state: &Shared) {
                     ipc::send(&error(Some(&gid), "The model is off."));
                     return;
                 };
+                if engine.is_nano() {
+                    if let Err(problem) = runtime::validate_nano_request(&msg) {
+                        drop(s);
+                        ipc::send(&error(Some(&gid), problem));
+                        return;
+                    }
+                }
                 s.gens.insert(gid.clone(), Arc::clone(&cancel));
                 engine
             };
@@ -509,7 +528,7 @@ fn handle(msg: Json, state: &Shared) {
             let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
             let mut params = runtime::GenParams::for_effort(effort, max_tokens);
             params.think_limit = msg.num_of("think_limit").map(|v| v.max(0.0) as usize).unwrap_or(0);
-            let agent = msg.get("agent").map(|a| {
+            let agent = msg.get("agent").filter(|_| !engine.is_nano()).map(|a| {
                 let mut cfg = tools::AgentCfg::new(a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace));
                 cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 cfg.bypass = a.bool_of("bypass").unwrap_or(false);
@@ -708,13 +727,21 @@ fn gpu_mv_cli(path: &str, name: &str, nb: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(), String> {
+fn generate_cli(path: &str, msg: &str, max_new: Option<&str>, effort: Option<&str>) -> Result<(), String> {
     use std::io::Write;
     let _perf = os::perf_hold();
     let threads = compute_threads();
     pool::init(threads);
     let t_load = std::time::Instant::now();
-    let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(path)?)?;
+    let header = gguf::Gguf::open(path)?;
+    if header.str("general.architecture") == Some("nemochonk") {
+        let max_new = max_new.map(str::parse::<usize>).transpose().map_err(|_| "invalid max_new_tokens")?.unwrap_or(48);
+        return runtime::generate_nano_cli(std::path::Path::new(path), &header, msg, max_new, effort.unwrap_or("low"));
+    }
+    let max_new = max_new.and_then(|s| s.parse::<usize>().ok()).unwrap_or(48);
+    let effort = effort.unwrap_or("off");
+    let tok = tokenizer::Tokenizer::from_gguf(&header)?;
+    drop(header);
     let mut base_model = model::Model::load(std::path::Path::new(path), threads)?;
     if let Ok(p) = std::env::var("LMX_MTP") {
         let n = base_model.attach(std::path::Path::new(&p))?;
@@ -1441,7 +1468,7 @@ fn main() {
                 eprintln!("usage: lmx-engine generate <first-shard.gguf> <message> [max_new_tokens] [xhigh|high|low|off]");
                 std::process::exit(2);
             };
-            if let Err(e) = generate_cli(p, msg, args.get(3).and_then(|s| s.parse().ok()).unwrap_or(48), args.get(4).map(String::as_str).unwrap_or("off")) {
+            if let Err(e) = generate_cli(p, msg, args.get(3).map(String::as_str), args.get(4).map(String::as_str)) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

@@ -159,6 +159,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   type Effort = 'off' | 'low' | 'high' | 'xhigh';
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let thinking = effort !== 'off';
+  const savedNanoEffort = store.load<Effort>('nanoEffort', 'low');
+  let nanoEffort: Effort = savedNanoEffort === 'high' || savedNanoEffort === 'xhigh' ? savedNanoEffort : 'low';
+  const isNano = (m: ModelRec | null | undefined) => m?.arch === 'nemochonk';
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
   let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
@@ -207,7 +210,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const isPcChat = (): boolean => !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
+  const isPcChat = (): boolean => !isNano(model()) && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
   const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
   const PC_MIN_CTX = 32768;
   let videosRoot: string | null = null;
@@ -280,7 +283,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   };
 
   const variantOf = (id: string) => store.load<string | null>(`variant.${id}`, null) ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
-  const turboOf = (_id: string) => true;
+  const turboOf = (id: string) => !isNano(ctx.plan.models.find((m) => m.id === id));
   const loadModel = (id: string) => {
     loading = true;
     loadedVariant = variantOf(id);
@@ -410,6 +413,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function selectModel(id: string) {
     ctx.modelId = id;
     store.save('model', id);
+    if (isNano(model())) {
+      pcOn = false;
+      if (current) current.pc = false;
+    }
     if (current) {
       current.model = id;
       if (current.messages.length) persist();
@@ -454,7 +461,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ],
       }],
     });
-    const folderPop = true
+    const folderPop = canTools
       ? iconPop({
           icon: 'folder', tip: ws ? `Folder: ${wsName}` : 'Choose a folder', on: !!ws, disabled: !!active, width: 300,
           sections: () => [{
@@ -467,10 +474,25 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         })
       : null;
-    const EFFORTS: [Effort, string, string][] = [['off', 'Off', 'Answers right away.'], ['high', 'On', 'Thinks step by step first. Slower, smarter.']];
+    const nano = isNano(m);
+    const EFFORTS: [Effort, string, string][] = nano
+      ? [['low', 'Low', 'Less reasoning.'], ['high', 'High', 'More reasoning.'], ['xhigh', 'Max', 'Maximum reasoning effort.']]
+      : [['off', 'Off', 'Answers right away.'], ['high', 'On', 'Thinks step by step first. Slower, smarter.']];
+    const selectedEffort = nano ? nanoEffort : effort;
     const thinkPop = iconPop({
-      icon: 'brain', tip: effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: effort !== 'off',
-      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: (effort === 'off') === (v === 'off'), onClick: () => { effort = v; thinking = v !== 'off'; store.save('effort', v); store.save('thinking', thinking); renderControls(); } })) }],
+      icon: 'brain', tip: nano ? `Reasoning: ${EFFORTS.find(([v]) => v === selectedEffort)?.[1]}` : effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: selectedEffort !== 'off',
+      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: nano ? selectedEffort === v : (effort === 'off') === (v === 'off'), onClick: () => {
+        if (nano) {
+          nanoEffort = v;
+          store.save('nanoEffort', v);
+        } else {
+          effort = v;
+          thinking = v !== 'off';
+          store.save('effort', v);
+          store.save('thinking', thinking);
+        }
+        renderControls();
+      } })) }],
     });
     const permPop = tOn
       ? iconPop({
@@ -567,7 +589,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         });
     ctlRow.replaceChildren(
-      ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : []), ...(searchPop ? [searchPop] : [])]),
+      ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(vid || nano ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : []), ...(searchPop ? [searchPop] : [])]),
       h('span', { class: 'ctl-sep' }),
       h('div', { class: 'ctl-anchor' }, modelChip, pickerMenu), ctxSel,
       h('span', { class: 'ctl-spacer' }), ctxWrap,
@@ -1307,7 +1329,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       greetEl.textContent = vid ? 'What video should we make?' : hello;
       chatView.classList.toggle('video-mode', vid);
       heroSub.replaceChildren(
-        vid && ready
+        vid && isNano(m)
+          ? h('p', { class: 'sub' }, 'NemoChonk Nano supports text chat. Select Qwen 4 for videos.')
+          : vid && ready
           ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your PC.`)
           : ready
           ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your PC` : 'Pick a model to start')
@@ -1589,8 +1613,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     });
     const g = primaryGpu(ctx.hw);
     const b = ctx.plan.budget;
-    const avail = ctx.plan.models.filter((m) => variantsOf(m.id).length > 0 || downloaded.has(m.id));
     const pcRam = ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb;
+    const nano = ctx.plan.models.find(isNano);
+    const nanoRow = nano ? h('div', { class: 'tier' },
+      h('div', { class: 'm-group tier-head' }, 'Optional CPU model'),
+      h('div', { class: 'card tier-row' },
+        h('div', { class: 'tier-main' },
+          h('div', { class: 'tier-name' }, nano.name, h('span', { class: 'tier-ver' }, 'Q2_K · 2-bit')),
+          h('div', { class: 'tier-sub' }, `44.2 GB · 64 GB RAM recommended · text chat with reasoning${nano.fits ? '' : ' · below recommended RAM'}`),
+        ),
+        rowActions(nano, 'q2_k', true),
+      ),
+    ) : null;
     const tiers = (): HTMLElement[] => {
       const TIERS = sharedTiers();
       const mine = myTier(pcRam);
@@ -1712,6 +1746,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('models', 'layers', 'Models',
         ...tiers(),
+        nanoRow,
       ),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
@@ -1895,6 +1930,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const pct = s.total > 0 ? Math.min(100, (100 * s.done) / s.total) : 0;
       const bar = () => h('div', { class: 'mini-bar', title: s.error ?? `${fmt(pct)}%` }, h('div', { class: 'mini-fill', style: { width: `${pct.toFixed(1)}%` } }));
       if (s.status === 'missing') {
+        if (isNano(m) && downloaded.has(m.id)) {
+          el.replaceChildren(h('span', { class: 'badge' }, 'Local GGUF'), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { selectModel(m.id); renderModels(); } }, 'Use in chat'));
+          return;
+        }
         el.replaceChildren(h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => act('start') }, icon('download', 14), 'Download'));
         return;
       }
@@ -2249,13 +2288,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     run(current);
   }
 
-  function historyFor(chat: Chat): ReturnType<typeof agentHistory> {
+  function historyFor(chat: Chat, m = model()): ReturnType<typeof agentHistory> {
     const from = chat.summary ? chat.summaryUpTo ?? 0 : 0;
     const out: ReturnType<typeof agentHistory> = [];
     for (const x of chat.messages.slice(from)) {
-      if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text));
+      if (x.role === 'assistant' && isNano(m)) {
+        if (x.text || x.reasoning) out.push({ role: 'assistant', content: x.text, reasoning: x.reasoning });
+      } else if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text));
       else if (x.role === 'user' && x.files?.length) {
-        const fm = forModel(x.text, x.files, sees(), chat.tools ?? toolsOn);
+        const fm = forModel(x.text, x.files, !!m?.vision, m?.tools !== false && (chat.tools ?? toolsOn));
         out.push(fm.images.length ? { role: 'user', content: fm.content, images: fm.images } : { role: 'user', content: fm.content });
       } else if (x.text || x.role === 'user') out.push({ role: x.role, content: x.text });
     }
@@ -2266,6 +2307,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function run(chat: Chat, opts: { thinking?: boolean; perm?: 'bypass' | 'ask'; tools?: boolean; model?: string } = {}) {
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? model();
     if (!m || !downloaded.has(m.id)) return;
+    if (isNano(m) && chat.video) {
+      toast('NemoChonk Nano supports text chat. Select Qwen 4 for videos.');
+      return;
+    }
     const refs = chat.messages.flatMap((x) => x.files ?? []);
     if (filesMissing(refs)) {
       void prefetch(refs).then(() => run(chat, opts));
@@ -2283,9 +2328,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chat.vsound = chat.vsound ?? store.load<string>('videoSound', 'on');
       void window.lmx.videoPrefs({ fmt: chat.vfmt, len: chat.vlen, sound: chat.vsound, voice: voiceReady() ? chat.voice : 'off' });
     }
-    const history = historyFor(chat);
+    const history = historyFor(chat, m);
     if (chat.video) history.unshift({ role: 'system', content: videoNote(chat) });
-    if (!useTools) history.unshift({ role: 'system', content: 'Tools are turned off in this chat, so you cannot create or save files, run commands or browse the web. If the user asks for that, give them the full result here and mention they can turn tools on with the wrench button under the message box so you can do it for them.' });
+    if (isNano(m)) history.unshift({ role: 'system', content: 'You are in a text-only chat. Answer here; you cannot access the web, run commands, edit files or see images.' });
+    else if (!useTools) history.unshift({ role: 'system', content: 'Tools are turned off in this chat, so you cannot create or save files, run commands or browse the web. If the user asks for that, give them the full result here and mention they can turn tools on with the wrench button under the message box so you can do it for them.' });
     const reply: Msg = useTools ? { role: 'assistant', text: '', agent: true, steps: [], at: Date.now() } : { role: 'assistant', text: '', at: Date.now() };
     chat.messages.push(reply);
     touch(chat);
@@ -2301,7 +2347,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     hudRate.textContent = '…';
     setBusy(true);
     send({
-      type: 'generate', id, chat: chat.id, messages: history, effort: opts.thinking !== undefined ? (think ? 'high' : 'off') : effort, model: m.id, context: chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : usePc ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
+      type: 'generate', id, chat: chat.id, messages: history, effort: isNano(m) ? nanoEffort : opts.thinking !== undefined ? (think ? 'high' : 'off') : effort, model: m.id, context: chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : usePc ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()],
       agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: mode === 'bypass', research: RESEARCH[research()], video: !!chat.video } : undefined,
     });
@@ -2773,7 +2819,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const video = sideMode === 'video';
     const key = `${loadedId}|${effort}|${video}`;
-    if ((!toolsOn && !video) || !loadedId || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
+    if ((!toolsOn && !video) || !loadedId || isNano(ctx.plan.models.find((m) => m.id === loadedId)) || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
     primedFor = key;
     send({ type: 'prime', effort, video });
   }, 2000);
@@ -2804,7 +2850,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (loadedId !== m.id) loading = true;
     setBusy(true);
     renderCompactBar();
-    send({ type: 'generate', id, chat: chat.id, messages: history, effort: 'off', max_tokens: 1500, model: m.id, context: contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id) });
+    send({ type: 'generate', id, chat: chat.id, messages: history, effort: isNano(m) ? 'low' : 'off', max_tokens: 1500, model: m.id, context: contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id) });
   }
 
   function renderMeter() {
@@ -3003,6 +3049,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const was = loadedId;
       imageMode = !!m.image;
       loadedId = m.loaded ? (m.model as string) : null;
+      loadedVariant = m.loaded ? m.variant ?? null : null;
       loadedCtx = m.context ?? 0;
       loading = false;
       if (loadedId) downloaded.add(loadedId);

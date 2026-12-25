@@ -1,5 +1,5 @@
 import { net } from 'electron';
-import type { FileSpec, VariantSpec } from './downloads';
+import { NANO_VARIANT, type FileSpec, type VariantSpec } from './downloads';
 
 const HUB = 'https://huggingface.co';
 
@@ -66,6 +66,10 @@ export function friendly(quant: string): string {
 const HELPER = /(^|\/)(mtp|dflash|draft|eagle|mmproj|imatrix)[-_/.]|(^|[-_/])(mtp|dflash|mmproj|imatrix)([-_.]|$)/i;
 
 export function quantVariants(model: string, l: RepoListing): VariantSpec[] {
+  if (model === NANO_VARIANT.model && l.repo === NANO_VARIANT.repo) {
+    const pinned = NANO_VARIANT.files[0];
+    return l.files.some((f) => f.path === pinned.path && f.bytes === pinned.bytes && f.sha256 === pinned.sha256) ? [NANO_VARIANT] : [];
+  }
   const author = l.repo.split('/')[0];
   const groups = new Map<string, { q: string; files: FileSpec[] }>();
   for (const f of l.files) {
@@ -102,7 +106,7 @@ export interface GgufProbe {
   runs: boolean;
 }
 
-const RUNNABLE = new Set(['qwen4exp']);
+const RUNNABLE = new Set(['qwen4exp', 'nemochonk']);
 
 class Reader {
   o = 0;
@@ -195,10 +199,16 @@ function parseHeader(b: Buffer): GgufProbe | 'more' {
 }
 
 export async function probeGguf(repo: string, revision: string, path: string): Promise<GgufProbe> {
+  if (!/\.gguf$/i.test(path)) throw new Error('Model header must be a GGUF file');
   const url = `${HUB}/${repo}/resolve/${revision}/${path.split('/').map(encodeURIComponent).join('/')}`;
   for (const n of [1 << 20, 4 << 20, 16 << 20]) {
     const r = await net.fetch(url, { headers: { 'User-Agent': 'LocalMaxxer', Range: `bytes=0-${n - 1}` }, credentials: 'omit' });
-    if (!r.ok && r.status !== 206) throw new Error(`Could not read the model header (${r.status})`);
+    // A model server that ignores Range must not turn discovery into a
+    // download of the entire (potentially tens of GB) artifact.
+    if (r.status !== 206) {
+      await r.body?.cancel();
+      throw new Error(`Could not read the ranged model header (${r.status})`);
+    }
     const b = Buffer.from(await r.arrayBuffer());
     const p = parseHeader(b);
     if (p !== 'more') return p;
