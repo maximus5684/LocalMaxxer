@@ -4,6 +4,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Mutex;
 
+#[path = "nemochonk_template.rs"]
+mod nemochonk_template;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ChatStyle {
     Qwen4,
@@ -14,6 +17,7 @@ pub enum ChatStyle {
     Glm,
     Gemma,
     TekkenRaw,
+    NemoChonk,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -158,6 +162,10 @@ impl Tokenizer {
     }
 
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
+        let nemochonk = g.str("general.architecture") == Some("nemochonk");
+        if nemochonk && (g.str("tokenizer.ggml.model") != Some("gpt2") || g.str("tokenizer.ggml.pre") != Some("tekken-num3")) {
+            return Err("NemoChonk requires the Tekken num3 tokenizer".into());
+        }
         if g.str("tokenizer.ggml.model") == Some("gemma4") {
             return Self::from_gguf_spm_bpe(g);
         }
@@ -243,9 +251,19 @@ impl Tokenizer {
         }
         let eos = eos as u32;
         let tpl = g.str("tokenizer.chat_template").unwrap_or("");
-        let style = if pre.tekken_num3 { ChatStyle::TekkenRaw } else if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
+        let style = if pre.tekken_num3 {
+            if nemochonk && nemochonk_template::recognizes(tpl) {
+                ChatStyle::NemoChonk
+            } else {
+                ChatStyle::TekkenRaw
+            }
+        } else if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
         let head: String = tpl.chars().take(400).collect();
-        let bos = if head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
+        let bos = if style == ChatStyle::NemoChonk {
+            // The pinned template emits BOS after its content macro.
+            let id = g.u64("tokenizer.ggml.bos_token_id").filter(|&id| id < tokens.len() as u64).ok_or("NemoChonk BOS token ID missing or outside vocabulary")?;
+            Some(id as u32)
+        } else if head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
         let lfm_tools = !pre.tekken_num3 && tpl.contains("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_end|>");
         Ok(Tokenizer { style, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, tekken_merges, byte_ids: Vec::new() })
     }
@@ -486,9 +504,9 @@ mod tokenizer_pre_tests {
         assert!(g.tensors.is_empty(), "expected metadata-only GGUF");
         assert_eq!(g.str("tokenizer.ggml.pre"), Some("tekken-num3"));
         let tok = Tokenizer::from_gguf(&g).expect("load production tokenizer");
-        assert_eq!(tok.style, ChatStyle::TekkenRaw);
+        assert_eq!(tok.style, ChatStyle::NemoChonk);
         assert!(!supports_tools(&tok));
-        assert!(chat_prompt(&tok, &[ChatMessage::new("user", "hello")], Effort::Off).is_err());
+        assert!(chat_prompt(&tok, &[ChatMessage::new("user", "hello")], Effort::High).is_ok());
         let json = crate::json::parse(&std::fs::read_to_string(golden).expect("read golden JSON")).expect("parse golden JSON");
         let cases = json.as_arr().expect("golden cases array");
         assert_eq!(cases.len(), 11);
@@ -923,7 +941,7 @@ pub fn supports_tools(tok: &Tokenizer) -> bool {
     if tok.lfm_tools {
         return true;
     }
-    !matches!(tok.style, ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw) && tok.special("<tool_call>").is_some() && tok.special("</tool_call>").is_some()
+    !matches!(tok.style, ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw | ChatStyle::NemoChonk) && tok.special("<tool_call>").is_some() && tok.special("</tool_call>").is_some()
 }
 
 fn gemma_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, add_gen: bool) -> Result<Vec<u32>, String> {
@@ -1142,6 +1160,10 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    if tok.style == ChatStyle::NemoChonk {
+        // The pinned template has no separate generation suffix.
+        return nemochonk_template::prompt(tok, messages, effort, tools);
+    }
     if tok.style == ChatStyle::TekkenRaw {
         return Err("Tekken chat template support is not implemented".into());
     }
@@ -1255,7 +1277,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
                 ids.extend(tok.encode("\n"));
             }
         }
-        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw => {}
+        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw | ChatStyle::NemoChonk => {}
         ChatStyle::ThinkPlain => {
             if effort == Effort::Off {
                 ids.push(think);
