@@ -43,6 +43,10 @@ void evaluate(const char * backend_path, const char * model_path,
     auto model_params = llama_model_default_params();
     model_params.devices = devices;
     model_params.n_gpu_layers = 0;
+    // Keep the oracle useful within a bounded memory cgroup even for Q2_K:
+    // the optional CPU repack buffer is not a memory map of the model.
+    model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
+    model_params.use_extra_bufts = false;
     model_params.check_tensors = true;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(model_path, model_params), llama_model_free);
