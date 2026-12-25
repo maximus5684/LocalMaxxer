@@ -14,6 +14,10 @@ mod iqgrid;
 mod json;
 mod kernels;
 mod model;
+#[cfg(test)]
+mod nemochonk_delta;
+#[cfg(test)]
+mod nemochonk_router;
 mod pool;
 mod quant;
 mod runtime;
