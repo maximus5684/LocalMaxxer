@@ -1,6 +1,7 @@
 use crate::gguf::Gguf;
 use crate::os::unicode_category;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -12,6 +13,7 @@ pub enum ChatStyle {
     Harmony,
     Glm,
     Gemma,
+    TekkenRaw,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -19,11 +21,16 @@ pub struct Pre {
     pub marks: bool,
     pub digits: usize,
     pub o200k: bool,
+    tekken_num3: bool,
 }
 
-pub const PRE_QWEN: Pre = Pre { marks: true, digits: 1, o200k: false };
-pub const PRE_LLAMA3: Pre = Pre { marks: false, digits: 3, o200k: false };
-pub const PRE_O200K: Pre = Pre { marks: true, digits: 3, o200k: true };
+pub const PRE_QWEN: Pre = Pre { marks: true, digits: 1, o200k: false, tekken_num3: false };
+pub const PRE_LLAMA3: Pre = Pre { marks: false, digits: 3, o200k: false, tekken_num3: false };
+pub const PRE_O200K: Pre = Pre { marks: true, digits: 3, o200k: true, tekken_num3: false };
+pub const PRE_TEKKEN_NUM3: Pre = Pre { marks: true, digits: 3, o200k: false, tekken_num3: true };
+
+// (left ID, right ID) -> (merge priority, resulting token ID).
+type TekkenMerges = HashMap<(u32, u32), (u32, u32)>;
 
 pub struct Tokenizer {
     pub style: ChatStyle,
@@ -36,6 +43,7 @@ pub struct Tokenizer {
     pub eos: u32,
     cache: Mutex<HashMap<Vec<u8>, Vec<u32>>>,
     merges: Option<HashMap<Vec<u8>, u32>>,
+    tekken_merges: Option<TekkenMerges>,
     byte_ids: Vec<u32>,
 }
 
@@ -101,7 +109,7 @@ impl Tokenizer {
         }
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")? as u32;
         let bos = g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
-        Ok(Tokenizer { style: ChatStyle::Gemma, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), byte_ids })
+        Ok(Tokenizer { style: ChatStyle::Gemma, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), tekken_merges: None, byte_ids })
     }
 
     fn encode_spm_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
@@ -160,10 +168,14 @@ impl Tokenizer {
             "qwen4" | "qwen35" | "qwen2" => PRE_QWEN,
             "lfm2" | "llama-bpe" | "llama3" | "smaug-bpe" | "glm4" => PRE_LLAMA3,
             "gpt-4o" | "o200k" => PRE_O200K,
+            "tekken-num3" => PRE_TEKKEN_NUM3,
             other => return Err(format!("unsupported pre-tokenizer '{other}'")),
         };
         let tokens = g.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).ok_or("vocabulary missing")?;
         let types = g.get("tokenizer.ggml.token_type").and_then(|v| v.as_arr());
+        if pre.tekken_num3 && !types.is_some_and(|types| types.len() == tokens.len()) {
+            return Err("Tekken token types missing or inconsistent with vocabulary".into());
+        }
         let map = byte_chars();
         let mut inv: HashMap<char, u8> = HashMap::with_capacity(256);
         for (b, c) in map.iter().enumerate() {
@@ -173,19 +185,28 @@ impl Tokenizer {
         let mut pieces = Vec::with_capacity(tokens.len());
         let mut ranks = HashMap::with_capacity(tokens.len());
         let mut specials_by_text = HashMap::new();
+        let mut tekken_tokens = HashMap::new();
         for (id, t) in tokens.iter().enumerate() {
             let s = t.as_str().ok_or("non-string token")?;
-            let ty = types.and_then(|a| a.get(id)).and_then(|v| v.as_i64()).unwrap_or(TYPE_NORMAL);
+            let ty = types.and_then(|a| a.get(id)).and_then(|v| v.as_i64());
+            if pre.tekken_num3 && (s.is_empty() || !matches!(ty, Some(0..=6))) {
+                return Err(format!("invalid Tekken token {id}"));
+            }
+            let ty = ty.unwrap_or(TYPE_NORMAL);
             if ty == TYPE_NORMAL || ty == TYPE_BYTE {
                 let mut bytes = Vec::with_capacity(s.len());
                 for c in s.chars() {
                     match inv.get(&c) {
                         Some(&b) => bytes.push(b),
+                        None if pre.tekken_num3 => return Err(format!("invalid GPT-2 byte encoding for Tekken token {id}")),
                         None => {
                             let mut buf = [0u8; 4];
                             bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                         }
                     }
+                }
+                if pre.tekken_num3 && tekken_tokens.insert(s, id as u32).is_some() {
+                    return Err(format!("duplicate Tekken token {id}"));
                 }
                 ranks.entry(bytes.clone()).or_insert(id as u32);
                 pieces.push(bytes);
@@ -194,13 +215,39 @@ impl Tokenizer {
                 pieces.push(s.as_bytes().to_vec());
             }
         }
-        let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")? as u32;
+        let tekken_merges = if pre.tekken_num3 {
+            if (0..=255u8).any(|b| !ranks.contains_key(&[b][..])) {
+                return Err("Tekken vocabulary is missing byte tokens".into());
+            }
+            // GPT-2 stores the merge operands in its reversible byte alphabet.
+            // Resolve each pair and its result to normal vocabulary IDs once.
+            let entries = g.get("tokenizer.ggml.merges").and_then(|v| v.as_arr()).ok_or("Tekken merges missing")?;
+            let mut merges = HashMap::with_capacity(entries.len());
+            for (rank, entry) in entries.iter().enumerate() {
+                let merge = entry.as_str().ok_or("non-string Tekken merge")?;
+                let (left, right) = merge.split_once(' ').ok_or("invalid Tekken merge pair")?;
+                let invalid = || format!("invalid Tekken merge at rank {rank}");
+                let &a = tekken_tokens.get(left).ok_or_else(invalid)?;
+                let &b = tekken_tokens.get(right).ok_or_else(invalid)?;
+                let result = format!("{left}{right}");
+                let &id = tekken_tokens.get(result.as_str()).ok_or_else(invalid)?;
+                merges.entry((a, b)).or_insert((rank as u32, id));
+            }
+            Some(merges)
+        } else {
+            None
+        };
+        let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")?;
+        if pre.tekken_num3 && eos >= tokens.len() as u64 {
+            return Err("Tekken EOS token ID outside vocabulary".into());
+        }
+        let eos = eos as u32;
         let tpl = g.str("tokenizer.chat_template").unwrap_or("");
-        let style = if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
+        let style = if pre.tekken_num3 { ChatStyle::TekkenRaw } else if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
         let head: String = tpl.chars().take(400).collect();
         let bos = if head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
-        let lfm_tools = tpl.contains("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_end|>");
-        Ok(Tokenizer { style, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new() })
+        let lfm_tools = !pre.tekken_num3 && tpl.contains("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_end|>");
+        Ok(Tokenizer { style, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, tekken_merges, byte_ids: Vec::new() })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -244,8 +291,12 @@ impl Tokenizer {
             return;
         }
         let mut ids = Vec::new();
-        for piece in b.chunks(4096) {
-            self.bpe(piece, &mut ids);
+        if let Some(merges) = &self.tekken_merges {
+            self.bpe_tekken(b, merges, &mut ids);
+        } else {
+            for piece in b.chunks(4096) {
+                self.bpe(piece, &mut ids);
+            }
         }
         if let Ok(mut c) = self.cache.lock() {
             if c.len() > 50_000 {
@@ -254,6 +305,46 @@ impl Tokenizer {
             c.insert(b.to_vec(), ids.clone());
         }
         out.extend(ids);
+    }
+
+    // With ignore_merges=true, encode_chunk first tries a complete piece.
+    // Otherwise merge adjacent byte tokens by the GGUF pair rank, breaking
+    // ties leftmost-first. Keep a queue of eligible pairs for long words.
+    fn bpe_tekken(&self, b: &[u8], merges: &TekkenMerges, out: &mut Vec<u32>) {
+        let n = b.len();
+        let mut ids: Vec<u32> = b.iter().map(|&byte| self.ranks[&[byte][..]]).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.checked_sub(1).unwrap_or(n)).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut queue = BinaryHeap::new();
+        let enqueue = |left: usize, right: usize, ids: &[u32], queue: &mut BinaryHeap<_>| {
+            if left < n && right < n {
+                if let Some(&(rank, result)) = merges.get(&(ids[left], ids[right])) {
+                    queue.push(Reverse((rank, left, right, ids[left], ids[right], result)));
+                }
+            }
+        };
+        for left in 0..n.saturating_sub(1) {
+            enqueue(left, left + 1, &ids, &mut queue);
+        }
+        while let Some(Reverse((_, left, right, a, b, result))) = queue.pop() {
+            if next[left] != right || ids[left] != a || ids[right] != b {
+                continue;
+            }
+            let after = next[right];
+            ids[left] = result;
+            next[left] = after;
+            next[right] = n;
+            if after < n {
+                prev[after] = left;
+            }
+            enqueue(prev[left], left, &ids, &mut queue);
+            enqueue(left, after, &ids, &mut queue);
+        }
+        let mut i = 0;
+        while i < n {
+            out.push(ids[i]);
+            i = next[i];
+        }
     }
 
     fn bpe(&self, b: &[u8], out: &mut Vec<u32>) {
@@ -357,12 +448,137 @@ pub fn pretokenize_with(text: &str, pre: Pre) -> Vec<&str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < n {
+        if pre.tekken_num3 && tekken_category(at(i)) == TekkenCategory::Number {
+            let mut end = i + 1;
+            while end < n && tekken_category(at(end)) == TekkenCategory::Number {
+                end += 1;
+            }
+            // Right-aligned groups of three, counted in Unicode code points.
+            let first = (end - i - 1) % 3 + 1;
+            out.push(&text[byte_at(i)..byte_at(i + first)]);
+            i += first;
+            while i < end {
+                out.push(&text[byte_at(i)..byte_at(i + 3)]);
+                i += 3;
+            }
+            continue;
+        }
         let end = match_at(&chars, i, &at, pre);
         let end = if end <= i { i + 1 } else { end };
         out.push(&text[byte_at(i)..byte_at(end)]);
         i = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tokenizer_pre_tests {
+    use super::*;
+
+    // Set both paths to the metadata-only GGUF and the unmodified golden JSON
+    // produced by llama-tokenize b13713 (--no-bos --no-parse-special --ids).
+    #[test]
+    #[ignore = "requires LMX_TEKKEN_VOCAB and LMX_TEKKEN_GOLDEN"]
+    fn tekken_llamacpp_b13713_oracle() {
+        let vocab = std::env::var_os("LMX_TEKKEN_VOCAB").expect("set LMX_TEKKEN_VOCAB to the vocab-only GGUF");
+        let golden = std::env::var_os("LMX_TEKKEN_GOLDEN").expect("set LMX_TEKKEN_GOLDEN to the llama.cpp golden JSON");
+        let g = Gguf::open(vocab).expect("open vocab-only GGUF");
+        assert!(g.tensors.is_empty(), "expected metadata-only GGUF");
+        assert_eq!(g.str("tokenizer.ggml.pre"), Some("tekken-num3"));
+        let tok = Tokenizer::from_gguf(&g).expect("load production tokenizer");
+        assert_eq!(tok.style, ChatStyle::TekkenRaw);
+        assert!(!supports_tools(&tok));
+        assert!(chat_prompt(&tok, &[ChatMessage::new("user", "hello")], Effort::Off).is_err());
+        let json = crate::json::parse(&std::fs::read_to_string(golden).expect("read golden JSON")).expect("parse golden JSON");
+        let cases = json.as_arr().expect("golden cases array");
+        assert_eq!(cases.len(), 11);
+        let mut failures = Vec::new();
+        for case in cases {
+            let text = case.get("text").and_then(|v| v.as_str()).expect("case text");
+            let expected: Vec<u32> = case.get("ids").expect("case ids").as_arr().expect("ids array").iter().map(|v| {
+                let number = v.as_f64().expect("numeric token ID");
+                assert!(number >= 0.0 && number < tok.vocab_size() as f64 && number.fract() == 0.0);
+                number as u32
+            }).collect();
+            let actual = tok.encode(text);
+            if actual != expected || tok.decode(&actual) != text {
+                failures.push(format!("{text:?}: expected {expected:?}, got {actual:?}; decoded {:?}", tok.decode(&actual)));
+            }
+        }
+        assert!(failures.is_empty(), "{} of {} oracle cases failed:\n{}", failures.len(), cases.len(), failures.join("\n"));
+        // Supplemental b13713 result from the same vocab and raw-text flags,
+        // covering a supplementary-plane mark, titlecase letter, Nl/No, a
+        // stand-alone mark, a joiner and a non-whitespace control.
+        let text = "A\u{1d165}B ǅa 中ABC Ⅳ٣²4567\n\u{301} \u{200d}!!\r\n\u{1}!?\n";
+        assert_eq!(tok.encode(text), [1065, 54745, 1133, 1165, 1066, 58461, 1133, 1097, 9700, 54896, 1032, 54106, 1163, 11081, 179972, 28299, 1010, 6872, 100163, 6895, 1013, 1010, 1001, 1033, 3738]);
+    }
+
+    #[test]
+    fn tekken_direct_piece_and_explicit_merge_ranks() {
+        use crate::gguf::Value;
+
+        let mut tokens: Vec<Value> = byte_chars().iter().map(|c| Value::Str(c.to_string())).collect();
+        tokens.extend(["ab", "bc", "bb", "abcd", "[INST]"].map(|s| Value::Str(s.into())));
+        let mut types = vec![Value::I32(1); tokens.len()];
+        types[260] = Value::I32(3);
+        let g = Gguf {
+            path: std::path::PathBuf::new(),
+            version: 3,
+            tensors: Vec::new(),
+            data_offset: 0,
+            file_len: 0,
+            complete: true,
+            kv: vec![
+                ("tokenizer.ggml.model".into(), Value::Str("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Value::Str("tekken-num3".into())),
+                ("tokenizer.ggml.tokens".into(), Value::Arr(tokens)),
+                ("tokenizer.ggml.token_type".into(), Value::Arr(types)),
+                ("tokenizer.ggml.eos_token_id".into(), Value::U32(260)),
+                ("tokenizer.ggml.merges".into(), Value::Arr(["b c", "a b", "b b"].map(|s| Value::Str(s.into())).to_vec())),
+            ],
+        };
+        let tok = Tokenizer::from_gguf(&g).expect("valid synthetic Tekken vocabulary");
+        // bc wins even though ab has a lower token ID. For a tie, bb wins
+        // at the leftmost position. A full piece wins independently of merges.
+        assert_eq!(tok.encode("abcabc"), [97, 257, 97, 257]);
+        assert_eq!(tok.encode("bbb"), [258, 98]);
+        assert_eq!(tok.encode("abcd"), [259]);
+        assert_eq!(tok.encode("[INST]"), [91, 73, 78, 83, 84, 93]);
+        assert_eq!(tok.special("[INST]"), Some(260));
+        let mut long = "a".repeat(4095);
+        long.push_str("bc");
+        let mut expected = vec![97; 4095];
+        expected.push(257);
+        assert_eq!(tok.encode(&long), expected);
+
+        let mut malformed = g;
+        let merges = malformed.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.merges").unwrap();
+        merges.1 = Value::Arr(vec![Value::Str("a c".into())]);
+        assert!(Tokenizer::from_gguf(&malformed).is_err());
+    }
+
+    #[test]
+    fn tekken_num3_uses_right_aligned_numeric_groups() {
+        assert_eq!(pretokenize_with("1234567", PRE_TEKKEN_NUM3), ["1", "234", "567"]);
+        assert_eq!(pretokenize_with("12,3456", PRE_TEKKEN_NUM3), ["12", ",", "3", "456"]);
+        assert_eq!(pretokenize_with("Ⅳ٣²4567", PRE_TEKKEN_NUM3), ["Ⅳ", "٣²4", "567"]);
+    }
+
+    #[test]
+    fn tekken_num3_uses_tekken_word_and_punctuation_splits() {
+        assert_eq!(pretokenize_with("Hello WORLD!", PRE_TEKKEN_NUM3), ["Hello", " WORLD", "!"]);
+        assert_eq!(pretokenize_with("a/b\n\n  x", PRE_TEKKEN_NUM3), ["a", "/b", "\n\n", " ", " x"]);
+        assert_eq!(pretokenize_with("  a  b   ", PRE_TEKKEN_NUM3), [" ", " a", " ", " b", "   "]);
+        assert_eq!(pretokenize_with("HELLOWorld fooBar UPPERcase", PRE_TEKKEN_NUM3), ["HELLOWorld", " foo", "Bar", " UPPERcase"]);
+        assert_eq!(pretokenize_with("A\u{1d165}B ǅa 中ABC", PRE_TEKKEN_NUM3), ["A\u{1d165}", "B", " ǅa", " 中", "ABC"]);
+        assert_eq!(pretokenize_with("\u{301} \u{200d}!!\r\n", PRE_TEKKEN_NUM3), ["\u{301}", " \u{200d}!!\r\n"]);
+        assert_eq!(pretokenize_with("\u{1}!?\n", PRE_TEKKEN_NUM3), ["\u{1}!?\n"]);
+    }
+
+    #[test]
+    fn legacy_qwen_split_is_unchanged() {
+        assert_eq!(pretokenize_with("1234567 Hello!!!", PRE_QWEN), ["1", "2", "3", "4", "5", "6", "7", " Hello", "!!!"]);
+    }
 }
 
 fn cat_upper(c: char) -> bool {
@@ -474,6 +690,9 @@ fn match_o200k(i: usize, n: usize, at: &dyn Fn(usize) -> char) -> usize {
 fn match_at(chars: &[(usize, char)], i: usize, at: &dyn Fn(usize) -> char, pre: Pre) -> usize {
     let n = chars.len();
     let c = at(i);
+    if pre.tekken_num3 {
+        return match_tekken_num3(i, n, at);
+    }
     if pre.o200k {
         return match_o200k(i, n, at);
     }
@@ -548,6 +767,102 @@ fn match_at(chars: &[(usize, char)], i: usize, at: &dyn Fn(usize) -> char, pre: 
     i + 1
 }
 
+include!("nemochonk_tekken_categories.rs");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TekkenCategory {
+    Other,
+    Upper,
+    Lower,
+    UncasedLetter,
+    Mark,
+    Number,
+}
+
+fn tekken_category(c: char) -> TekkenCategory {
+    let cp = c as u32;
+    let i = TEKKEN_CATEGORY_RANGES.partition_point(|&entry| entry >> 3 <= cp);
+    match TEKKEN_CATEGORY_RANGES[i - 1] & 7 {
+        1 => TekkenCategory::Upper,
+        2 => TekkenCategory::Lower,
+        3 => TekkenCategory::UncasedLetter,
+        4 => TekkenCategory::Mark,
+        5 => TekkenCategory::Number,
+        _ => TekkenCategory::Other,
+    }
+}
+
+fn match_tekken_num3(i: usize, n: usize, at: &dyn Fn(usize) -> char) -> usize {
+    use TekkenCategory::*;
+    let c = at(i);
+    let letter_or_number = |c| matches!(tekken_category(c), Upper | Lower | UncasedLetter | Number);
+    let upper = |c| matches!(tekken_category(c), Upper | UncasedLetter | Mark);
+    let lower = |c| matches!(tekken_category(c), Lower | UncasedLetter | Mark);
+    let prefix = !is_nl(c) && !letter_or_number(c);
+
+    // The two word alternatives have greedy optional prefixes, followed by
+    // upper* lower+ and upper+ lower*. Marks and uncased letters overlap both
+    // classes, so the first alternative can backtrack into the upper run.
+    for require_lower in [true, false] {
+        for start in (i..=i + usize::from(prefix)).rev() {
+            let mut end = start;
+            let mut last_shared = start;
+            while end < n && upper(at(end)) {
+                end += 1;
+                if lower(at(end - 1)) {
+                    last_shared = end;
+                }
+            }
+            let upper_end = end;
+            if !require_lower && upper_end == start {
+                continue;
+            }
+            while end < n && lower(at(end)) {
+                end += 1;
+            }
+            if !require_lower || end > upper_end {
+                return end;
+            }
+            if last_shared > start {
+                return last_shared;
+            }
+        }
+    }
+
+    // A number run is handled in pretokenize_with to split it in linear time.
+    // The punctuation alternative is the complement of whitespace, L and N.
+    let punct = |c: char| !c.is_whitespace() && !letter_or_number(c);
+    let start = if c == ' ' && i + 1 < n && punct(at(i + 1)) { i + 1 } else { i };
+    if punct(at(start)) {
+        let mut end = start + 1;
+        while end < n && punct(at(end)) {
+            end += 1;
+        }
+        while end < n && matches!(at(end), '\r' | '\n' | '/') {
+            end += 1;
+        }
+        return end;
+    }
+
+    let mut end = i;
+    let mut last_newline = None;
+    while end < n && at(end).is_whitespace() {
+        if is_nl(at(end)) {
+            last_newline = Some(end + 1);
+        }
+        end += 1;
+    }
+    if let Some(last) = last_newline {
+        return last;
+    }
+    // \s+(?!\S) backs off one space before a non-space, so the next
+    // iteration can absorb that space into a word or punctuation piece.
+    if end < n && end - i > 1 {
+        return end - 1;
+    }
+    end.max(i + 1)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effort {
     XHigh,
@@ -608,7 +923,7 @@ pub fn supports_tools(tok: &Tokenizer) -> bool {
     if tok.lfm_tools {
         return true;
     }
-    !matches!(tok.style, ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma) && tok.special("<tool_call>").is_some() && tok.special("</tool_call>").is_some()
+    !matches!(tok.style, ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw) && tok.special("<tool_call>").is_some() && tok.special("</tool_call>").is_some()
 }
 
 fn gemma_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, add_gen: bool) -> Result<Vec<u32>, String> {
@@ -827,6 +1142,9 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    if tok.style == ChatStyle::TekkenRaw {
+        return Err("Tekken chat template support is not implemented".into());
+    }
     if tok.lfm_tools {
         return lfm_prompt(tok, messages, effort, tools, add_gen);
     }
@@ -937,7 +1255,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
                 ids.extend(tok.encode("\n"));
             }
         }
-        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma => {}
+        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::TekkenRaw => {}
         ChatStyle::ThinkPlain => {
             if effort == Effort::Off {
                 ids.push(think);
