@@ -38,6 +38,11 @@ pub struct Gpu {
     arena: Vec<(u64, u64, u64)>,
     pub name: String,
     pub vram_used: u64,
+    // Nano matvec mode counts every explicit VkDeviceMemory allocation,
+    // including staging and scratch, against a single caller-supplied cap.
+    memory_limit: Option<u64>,
+    allocated_bytes: u64,
+    staging_capacity: u64,
     recording: bool,
     pending: bool,
     stage_used: u64,
@@ -103,11 +108,39 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
+        Self::new_inner(index, None)
+    }
+
+    pub fn new_matvec(index: usize, budget_bytes: u64) -> Result<Gpu, String> {
+        if budget_bytes == 0 {
+            return Err("Vulkan matvec requires a nonzero memory budget".into());
+        }
+        Self::new_inner(index, Some(budget_bytes))
+    }
+
+    fn new_inner(index: usize, memory_limit: Option<u64>) -> Result<Gpu, String> {
+        let matvec_only = memory_limit.is_some();
         let vkc = Vk::new()?;
         let pd = *vkc.devices().get(index).ok_or("no such GPU")?;
         let inst = &vkc.instance;
         let props = unsafe { inst.get_physical_device_properties(pd) };
         let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        if matvec_only {
+            if !matches!(props.device_type, vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::VIRTUAL_GPU) {
+                return Err(format!("{name}: Vulkan matvec requires a GPU physical device"));
+            }
+            if props.api_version < vk::API_VERSION_1_3 || vkc.api < vk::API_VERSION_1_3 {
+                return Err(format!("{name}: Vulkan matvec requires Vulkan 1.3"));
+            }
+            let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+            unsafe { inst.get_physical_device_properties2(pd, &mut properties) };
+            if !subgroup.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+                || !subgroup.supported_operations.contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC)
+            {
+                return Err(format!("{name}: compute subgroup arithmetic is required"));
+            }
+        }
         let fams = unsafe { inst.get_physical_device_queue_family_properties(pd) };
         let qfam = fams
             .iter()
@@ -116,14 +149,14 @@ impl Gpu {
             .ok_or("no compute queue")? as u32;
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
-        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).storage_buffer8_bit_access(true).shader_int8(true);
-        let core = vk::PhysicalDeviceFeatures::default().shader_int16(true);
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(!matvec_only);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).storage_buffer8_bit_access(!matvec_only).shader_int8(!matvec_only);
+        let core = vk::PhysicalDeviceFeatures::default().shader_int16(!matvec_only);
         let exts = unsafe { inst.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
-        let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
+        let coherent_amd = !matvec_only && has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
-        let dot8 = {
+        let dot8 = !matvec_only && {
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut qf = vk::PhysicalDeviceFeatures2::default().push_next(&mut q13);
             unsafe { inst.get_physical_device_features2(pd, &mut qf) };
@@ -152,16 +185,38 @@ impl Gpu {
         let dev = unsafe { inst.create_device(pd, &dci, None) }.map_err(|e| format!("vkCreateDevice: {e}"))?;
         let queue = unsafe { dev.get_device_queue(qfam, 0) };
         let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
-        let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| e.to_string())?;
-        let cbs = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }.map_err(|e| e.to_string())?;
-        let cmd = cbs[0];
-        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
-        let fence2 = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
-        let alt = (cbs[1], fence2, false);
+        let staging_capacity = memory_limit.map_or(STAGING, |cap| (cap / 8).min(1 << 20).max(256) & !255);
+        let mut g = Gpu {
+            dev, queue, mem, name,
+            pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            alt: (vk::CommandBuffer::null(), vk::Fence::null(), false),
+            slot: 0,
+            layout: vk::PipelineLayout::null(),
+            pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(),
+            vram_used: 0, memory_limit, allocated_bytes: 0, staging_capacity,
+            recording: false, pending: false, stage_used: 0,
+            t_submit: 0.0, t_fence: 0.0,
+            sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8,
+            prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0,
+            tag: None, _vkc: vkc,
+        };
+        g.pool = unsafe { g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| e.to_string())?;
+        let cbs = unsafe { g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(g.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }.map_err(|e| e.to_string())?;
+        g.cmd = cbs[0];
+        g.alt.0 = cbs[1];
+        g.fence = unsafe { g.dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
+        g.alt.1 = unsafe { g.dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
-        let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, _vkc: vkc };
-        g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
+        g.layout = unsafe { g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
+        g.staging = Some(g.alloc_raw(staging_capacity, Mem::Upload)?);
+        if matvec_only {
+            for (name, spv) in [("mv_f32", MV_F32), ("mv_bf16", MV_BF16), ("mv_q8", MV_Q8), ("mv_q2k_nano", MV_Q2K_NANO), ("mv_mxfp4_nano", MV_MXFP4_NANO)] {
+                g.add_pipeline(name, spv)?;
+            }
+            return Ok(g);
+        }
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
             let cap = 65536u32;
@@ -265,18 +320,34 @@ impl Gpu {
             let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
             let res = self.dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None);
             self.dev.destroy_shader_module(sm, None);
-            let p = res.map_err(|(_, e)| format!("pipeline {name}: {e}"))?[0];
+            let p = match res {
+                Ok(pipes) => pipes[0],
+                Err((pipes, e)) => {
+                    for pipe in pipes {
+                        self.dev.destroy_pipeline(pipe, None);
+                    }
+                    return Err(format!("pipeline {name}: {e}"));
+                }
+            };
             self.pipes.insert(name, p);
         }
         Ok(())
     }
 
     fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
+        if self.memory_limit.is_some_and(|limit| size > limit - self.allocated_bytes) {
+            return Err(format!("Vulkan buffer of {size} bytes exceeds remaining memory budget"));
+        }
         let host = kind != Mem::Device;
         unsafe {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None).map_err(|e| e.to_string())?;
             let req = self.dev.get_buffer_memory_requirements(buf);
+            let total = self.allocated_bytes.checked_add(req.size);
+            let Some(total) = total.filter(|&n| self.memory_limit.is_none_or(|cap| n <= cap)) else {
+                self.dev.destroy_buffer(buf, None);
+                return Err(format!("Vulkan allocation of {} bytes exceeds memory budget ({} bytes already allocated)", req.size, self.allocated_bytes));
+            };
             let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let ti = match kind {
                 Mem::Device => find_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
@@ -288,19 +359,65 @@ impl Gpu {
                 Mem::Readback => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                     .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
-            }
-            .ok_or("no memory type")?;
+            };
+            let Some(ti) = ti else {
+                self.dev.destroy_buffer(buf, None);
+                return Err("no memory type".into());
+            };
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ti).push_next(&mut flags);
-            let mem = self.dev.allocate_memory(&ai, None).map_err(|e| format!("allocate {} MB: {e}", size >> 20))?;
-            self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
+            let mem = match self.dev.allocate_memory(&ai, None) {
+                Ok(mem) => mem,
+                Err(e) => {
+                    self.dev.destroy_buffer(buf, None);
+                    return Err(format!("allocate {} MB: {e}", size >> 20));
+                }
+            };
+            if let Err(e) = self.dev.bind_buffer_memory(buf, mem, 0) {
+                self.dev.destroy_buffer(buf, None);
+                self.dev.free_memory(mem, None);
+                return Err(e.to_string());
+            }
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
+            if addr == 0 && self.memory_limit.is_some() {
+                self.dev.destroy_buffer(buf, None);
+                self.dev.free_memory(mem, None);
+                return Err("Vulkan returned a null buffer device address".into());
+            }
+            let ptr = if host {
+                match self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
+                    Ok(ptr) => ptr as *mut u8,
+                    Err(e) => {
+                        self.dev.destroy_buffer(buf, None);
+                        self.dev.free_memory(mem, None);
+                        return Err(e.to_string());
+                    }
+                }
+            } else { std::ptr::null_mut() };
+            self.allocated_bytes = total;
             if !host {
                 self.vram_used += req.size;
             }
             Ok(Buf { buf, mem, addr, ptr })
         }
+    }
+
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
+
+    /// A single fixed arena for Nano. All subsequent suballocations are
+    /// permanent until this Gpu is dropped; there is no growth or eviction.
+    pub fn reserve_matvec_arena(&mut self, size: u64) -> Result<(), String> {
+        if self.memory_limit.is_none() || !self.arena.is_empty() || size % 256 != 0 {
+            return Err("invalid fixed matvec arena reservation".into());
+        }
+        if size != 0 {
+            let b = self.alloc_raw(size, Mem::Device)?;
+            self.arena.push((self.owned.len() as u64, 0, size));
+            self.owned.push(b);
+        }
+        Ok(())
     }
 
     pub fn buffer(&mut self, size: u64) -> Result<(u64, vk::Buffer), String> {
@@ -367,15 +484,18 @@ impl Gpu {
     }
 
     pub fn arena_alloc(&mut self, size: u64) -> Result<(u64, vk::Buffer, u64), String> {
-        let size = (size + 255) & !255;
+        let size = size.checked_add(255).ok_or("arena size overflow")? & !255;
         for (idx, a) in self.arena.iter_mut().enumerate() {
-            if a.1 + size <= a.2 {
+            if size <= a.2 - a.1 {
                 let off = a.1;
                 a.1 += size;
                 let b = &self.owned[a.0 as usize];
                 let _ = idx;
                 return Ok((b.addr + off, b.buf, off));
             }
+        }
+        if self.memory_limit.is_some() {
+            return Err("fixed matvec arena capacity exceeded".into());
         }
         let mut chunk = ARENA_CHUNK.max(size);
         let b = loop {
@@ -404,9 +524,9 @@ impl Gpu {
         };
         let mut done = 0usize;
         while done < data.len() {
-            let n = (data.len() - done).min(STAGING as usize);
+            let n = (data.len() - done).min(self.staging_capacity as usize);
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(done), sptr, n) };
-            self.begin();
+            self.begin_checked()?;
             unsafe {
                 self.dev.cmd_copy_buffer(self.cmd, sbuf, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: dst_off + done as u64, size: n as u64 }]);
             }
@@ -433,14 +553,44 @@ impl Gpu {
         Ok(out)
     }
 
-    pub fn begin(&mut self) {
-        if self.recording {
-            return;
+    pub fn download_f32_into(&mut self, src: vk::Buffer, src_off: u64, out: &mut [f32]) -> Result<(), String> {
+        self.flush_stage()?;
+        let (sbuf, sptr) = {
+            let s = self.staging.as_ref().unwrap();
+            (s.buf, s.ptr)
+        };
+        let chunk_floats = (self.staging_capacity / 4) as usize;
+        for (i, chunk) in out.chunks_mut(chunk_floats).enumerate() {
+            let bytes = (chunk.len() * 4) as u64;
+            let offset = src_off + (i * chunk_floats * 4) as u64;
+            self.begin_checked()?;
+            self.barrier();
+            unsafe {
+                self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: offset, dst_offset: 0, size: bytes }]);
+                let mb = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                self.dev.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(), &mb, &[], &[]);
+            }
+            self.submit_wait()?;
+            unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, chunk.as_mut_ptr(), chunk.len()) };
         }
-        let _ = self.wait();
+        Ok(())
+    }
+
+    pub fn begin(&mut self) {
+        let _ = self.begin_checked();
+    }
+
+    pub fn begin_checked(&mut self) -> Result<(), String> {
+        if self.recording {
+            return Ok(());
+        }
+        self.wait()?;
         unsafe {
-            self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).ok();
-            self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            self.dev.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
+            self.dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             if let Some(p) = self.prof.as_mut() {
                 p.names.clear();
                 self.dev.cmd_reset_query_pool(self.cmd, p.pool, 0, p.cap);
@@ -448,6 +598,7 @@ impl Gpu {
             }
         }
         self.recording = true;
+        Ok(())
     }
 
     fn stamp(&mut self, name: &'static str) {
@@ -536,7 +687,7 @@ impl Gpu {
 
     pub fn stage(&mut self, dst: vk::Buffer, dst_off: u64, parts: &[&[u8]]) -> Result<(), String> {
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        if total as u64 > STAGING {
+        if total as u64 > self.staging_capacity {
             self.flush_stage()?;
             let mut off = dst_off;
             for p in parts {
@@ -545,7 +696,7 @@ impl Gpu {
             }
             return Ok(());
         }
-        if self.stage_used + total as u64 > STAGING {
+        if self.stage_used + total as u64 > self.staging_capacity {
             self.flush_stage()?;
         }
         if self.stage_used == 0 {
@@ -719,7 +870,7 @@ pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: 
             g.upload(sb, so, &sc)?;
             Ok(GpuWeight { kind: "mv_q8", qs: qa, sc: sa, rows, cols })
         }
-        12 => {
+        12 if g.memory_limit.is_none() => {
             let (a, b, o) = g.arena_alloc(data.len() as u64)?;
             g.upload(b, o, data)?;
             Ok(GpuWeight { kind: "mv_q4k", qs: a, sc: 0, rows, cols })
@@ -729,6 +880,20 @@ pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: 
             g.upload(b, o, data)?;
             Ok(GpuWeight { kind: if ty == 30 { "mv_bf16" } else { "mv_f32" }, qs: a, sc: 0, rows, cols })
         }
+        10 | 39 if g.memory_limit.is_some() => {
+            // The Nano kernels consume the original packed blocks. Pad only
+            // the final MXFP4 word so byte extraction never reads beyond it.
+            let (a, b, o) = g.arena_alloc(data.len() as u64)?;
+            let whole = data.len() & !3;
+            g.upload(b, o, &data[..whole])?;
+            if whole < data.len() {
+                let mut tail = [0u8; 4];
+                tail[..data.len() - whole].copy_from_slice(&data[whole..]);
+                g.upload(b, o + whole as u64, &tail)?;
+            }
+            Ok(GpuWeight { kind: if ty == 10 { "mv_q2k_nano" } else { "mv_mxfp4_nano" }, qs: a, sc: 0, rows, cols })
+        }
+        other if g.memory_limit.is_some() => Err(format!("bounded Vulkan matvec has no exact upload for ggml type {other}")),
         t if crate::quant::supported(t) && cols % 32 == 0 => upload_weight_q8(g, t, rows, cols, row_bytes, data),
         other => Err(format!("GPU upload of ggml type {other} not supported yet")),
     }
@@ -786,7 +951,7 @@ pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: us
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let q = matches!(w.kind, "mv_q8" | "mv_q4k");
     let push = Push::new().addr(w.qs).addr(w.sc).addr(x).addr(y).u32(w.cols as u32).u32(first_row as u32).u32(accumulate as u32).f32(alpha);
-    if !q || *OLD.get_or_init(|| std::env::var("LMX_OLDMV").is_ok()) {
+    if g.memory_limit.is_some() || !q || *OLD.get_or_init(|| std::env::var("LMX_OLDMV").is_ok()) {
         g.dispatch(w.kind, &push, rows as u32);
     } else if w.cols <= 512 {
         g.dispatch(if w.kind == "mv_q8" { "mvs_q8" } else { "mvs_q4k" }, &push.u32(rows as u32), rows.div_ceil(8) as u32);

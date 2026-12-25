@@ -1,4 +1,4 @@
-//! Single-sequence, CPU-only execution of an admitted Nano text trunk.
+//! Single-sequence execution of an admitted Nano text trunk.
 
 use crate::json::Json;
 use crate::nemochonk_attention::AttentionShape;
@@ -7,7 +7,7 @@ use crate::nemochonk_gdp::{GdpState, GdpWeights, ProjectedToken};
 use crate::nemochonk_gguf::{FfnKind, GdpShape, MixerKind, TextTrunk, Topology};
 use crate::nemochonk_mqa::MqaCache;
 use crate::nemochonk_residual::WideResidual;
-use crate::nemochonk_weights::{Tensor, WeightStore};
+use crate::nemochonk_weights::{CpuMatVec, MatVec, Tensor, WeightStore};
 use std::path::Path;
 
 enum Mixer {
@@ -17,8 +17,9 @@ enum Mixer {
 
 /// The model weights, recurrent state and attention caches for one sequence.
 /// A failed forward pass may have advanced some layers; discard that session.
-pub struct Session {
+pub struct Session<B = CpuMatVec> {
     weights: WeightStore,
+    backend: B,
     topology: Topology,
     mixers: Vec<Mixer>,
     ffn: FfnWorkspace,
@@ -29,6 +30,18 @@ pub struct Session {
 
 impl Session {
     pub fn open(path: &Path, capacity: usize) -> Result<Self, String> {
+        Self::open_with_backend(path, capacity, |_, _| Ok(CpuMatVec))
+    }
+}
+
+impl<B: MatVec> Session<B> {
+    /// Construct a backend for this admitted weight store for the lifetime of
+    /// the session. Backend placement must never outlive its source model.
+    pub fn open_with_backend(
+        path: &Path,
+        capacity: usize,
+        make_backend: impl FnOnce(&WeightStore, &Topology) -> Result<B, String>,
+    ) -> Result<Self, String> {
         let weights = WeightStore::open(path)?;
         let trunk = TextTrunk::admit(weights.directory())?;
         if capacity == 0 || capacity > trunk.topology.context_length {
@@ -77,8 +90,10 @@ impl Session {
             };
             mixers.push(mixer);
         }
+        let backend = make_backend(&weights, &topology)?;
         Ok(Self {
             weights,
+            backend,
             topology,
             mixers,
             ffn: FfnWorkspace::default(),
@@ -86,6 +101,10 @@ impl Session {
             position: 0,
             poisoned: false,
         })
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
 
     pub fn n_vocab(&self) -> usize {
@@ -163,8 +182,19 @@ impl Session {
                     )?;
                 }
                 match mixer {
-                    Mixer::Gdp(state) => gdp_step(&block, state, t.gdp, eps, &input, &mut update)?,
-                    Mixer::Sdsa(cache) => update = cache.step(&self.weights, &input)?,
+                    Mixer::Gdp(state) => gdp_step(
+                        &block,
+                        &mut self.backend,
+                        state,
+                        t.gdp,
+                        eps,
+                        &input,
+                        &mut update,
+                    )?,
+                    Mixer::Sdsa(cache) => {
+                        update =
+                            cache.step_with_backend(&self.weights, &mut self.backend, &input)?
+                    }
                 }
                 block.write(residual, "attn", &update)?;
 
@@ -178,7 +208,9 @@ impl Session {
                     eps,
                     &mut input,
                 )?;
-                let mut linear = |matrix, x: &[f32], out: &mut [f32]| block.linear(matrix, x, out);
+                let mut linear = |matrix, x: &[f32], out: &mut [f32]| {
+                    block.linear(&mut self.backend, matrix, x, out)
+                };
                 match layer.ffn {
                     FfnKind::None => unreachable!(),
                     FfnKind::Dense { width } => {
@@ -219,9 +251,12 @@ impl Session {
         let norm = vector(&self.weights.tensor("output_norm.weight")?, e)?;
         residual.read_norm(&read, &norm, eps, &mut input)?;
         finite("output norm", &input)?;
-        self.weights
-            .tensor("output.weight")?
-            .mul(0, &input, &mut logits)?;
+        self.backend.mul(
+            &self.weights.tensor("output.weight")?,
+            0,
+            &input,
+            &mut logits,
+        )?;
         finite("output logits", &logits)?;
         Ok(logits)
     }
@@ -303,12 +338,24 @@ impl BlockWeights<'_> {
         Ok(())
     }
 
-    fn project(&self, suffix: &str, input: &[f32], out: &mut [f32]) -> Result<(), String> {
-        self.tensor(suffix)?.mul(0, input, out)?;
+    fn project(
+        &self,
+        backend: &mut impl MatVec,
+        suffix: &str,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        backend.mul(&self.tensor(suffix)?, 0, input, out)?;
         finite(suffix, out)
     }
 
-    fn linear(&self, matrix: Matrix, input: &[f32], out: &mut [f32]) -> Result<(), String> {
+    fn linear(
+        &self,
+        backend: &mut impl MatVec,
+        matrix: Matrix,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
         let (suffix, plane) = match matrix {
             Matrix::DenseUp => ("ffn_up.weight", 0),
             Matrix::DenseDown => ("ffn_down.weight", 0),
@@ -320,12 +367,13 @@ impl BlockWeights<'_> {
             Matrix::SharedUp => ("ffn_up_shexp.weight", 0),
             Matrix::SharedDown => ("ffn_down_shexp.weight", 0),
         };
-        self.tensor(suffix)?.mul(plane, input, out)
+        backend.mul(&self.tensor(suffix)?, plane, input, out)
     }
 }
 
 fn gdp_step(
     block: &BlockWeights<'_>,
+    backend: &mut impl MatVec,
     state: &mut GdpState,
     g: GdpShape,
     epsilon: f32,
@@ -335,15 +383,15 @@ fn gdp_step(
     let mut qkv = zeros(g.conv_channels)?;
     let (q, rest) = qkv.split_at_mut(g.query_width);
     let (k, v) = rest.split_at_mut(g.key_width);
-    block.project("attn_q.weight", input, q)?;
-    block.project("attn_k.weight", input, k)?;
-    block.project("attn_v.weight", input, v)?;
+    block.project(backend, "attn_q.weight", input, q)?;
+    block.project(backend, "attn_k.weight", input, k)?;
+    block.project(backend, "attn_v.weight", input, v)?;
     let mut alpha = zeros(g.heads)?;
     let mut beta = zeros(g.beta_width)?;
     let mut gate = zeros(g.gate_width)?;
-    block.project("ssm_alpha.weight", input, &mut alpha)?;
-    block.project("ssm_beta.weight", input, &mut beta)?;
-    block.project("attn_gate.weight", input, &mut gate)?;
+    block.project(backend, "ssm_alpha.weight", input, &mut alpha)?;
+    block.project(backend, "ssm_beta.weight", input, &mut beta)?;
+    block.project(backend, "attn_gate.weight", input, &mut gate)?;
 
     let conv_tensor = block.tensor("ssm_conv1d.weight")?;
     let mut conv = zeros(g.conv_channels * g.conv_kernel)?;
@@ -372,25 +420,35 @@ fn gdp_step(
             &mut out,
         )
         .map_err(|err| err.to_string())?;
-    block.project("attn_output.weight", &out, output)
+    block.project(backend, "attn_output.weight", &out, output)
 }
 
 /// Fixed-ID diagnostic. Validate the entire request before stepping and only
 /// publish the JSON after every token has succeeded.
 pub fn logits(path: &Path, ids: &[String]) -> Result<Json, String> {
-    let tokens = ids
-        .iter()
+    let tokens = parse_ids(ids)?;
+    let mut session = Session::open(path, tokens.len())?;
+    fixed_logits(&mut session, &tokens)
+}
+
+pub(crate) fn parse_ids(ids: &[String]) -> Result<Vec<u32>, String> {
+    ids.iter()
         .map(|id| {
             id.parse::<u32>()
                 .map_err(|_| format!("invalid token ID {id:?}"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut session = Session::open(path, tokens.len())?;
-    for &token in &tokens {
+        .collect()
+}
+
+pub(crate) fn fixed_logits(
+    session: &mut Session<impl MatVec>,
+    tokens: &[u32],
+) -> Result<Json, String> {
+    for &token in tokens {
         session.validate_token(token)?;
     }
     let mut rows = Vec::new();
-    for (position, token_id) in tokens.into_iter().enumerate() {
+    for (position, &token_id) in tokens.iter().enumerate() {
         let logits = session.step(token_id)?;
         rows.push(
             Json::obj()

@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 unused;
+    F32 x;
+    F32 y;
+    uint cols;
+    uint first_row;
+    uint accumulate;
+    float alpha;
+} p;
+
+const int values[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+shared float red[64];
+
+uint byte_at(uint offset) {
+    return (p.w.v[offset / 4u] >> (8u * (offset % 4u))) & 255u;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + p.first_row;
+    uint blocks = p.cols / 32u;
+    float acc = 0.0;
+    // MXFP4 stores an E8M0 exponent followed by sixteen pairs of E2M1
+    // codes. Decode the original 17-byte block without re-quantization.
+    for (uint b = gl_LocalInvocationID.x; b < blocks; b += 64u) {
+        uint base = (row * blocks + b) * 17u;
+        uint e = byte_at(base);
+        float d = uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u));
+        for (uint i = 0u; i < 16u; ++i) {
+            uint codes = byte_at(base + 1u + i);
+            acc += (d * float(values[codes & 15u])) * p.x.v[b * 32u + i];
+            acc += (d * float(values[codes >> 4u])) * p.x.v[b * 32u + i + 16u];
+        }
+    }
+    float sum = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) red[gl_SubgroupID] = sum;
+        barrier();
+        sum = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) sum += red[i];
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        uint o = gl_WorkGroupID.x;
+        p.y.v[o] = (p.accumulate != 0u ? p.y.v[o] : 0.0) + p.alpha * sum;
+    }
+}

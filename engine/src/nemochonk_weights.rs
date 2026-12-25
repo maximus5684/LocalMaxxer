@@ -1,4 +1,4 @@
-//! Read-only tensor access for the NemoChonk CPU reference.
+//! Read-only tensor access and the NemoChonk projection interface.
 use crate::{gguf, kernels, os::MappedFile, quant};
 use std::{collections::HashMap, path::Path};
 
@@ -78,8 +78,34 @@ pub struct Tensor<'a> {
     row_bytes: usize,
 }
 
+/// The scalar graph owns all state. A backend may accelerate individual
+/// matrix-vector products using an exact tensor plane from this weight store.
+pub trait MatVec {
+    fn mul(
+        &mut self,
+        tensor: &Tensor<'_>,
+        plane: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String>;
+}
+
+pub struct CpuMatVec;
+
+impl MatVec for CpuMatVec {
+    fn mul(
+        &mut self,
+        tensor: &Tensor<'_>,
+        plane: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        tensor.mul(plane, x, out)
+    }
+}
+
 impl<'a> Tensor<'a> {
-    fn new(info: &'a gguf::TensorInfo, bytes: &'a [u8]) -> Result<Self, String> {
+    pub(crate) fn new(info: &'a gguf::TensorInfo, bytes: &'a [u8]) -> Result<Self, String> {
         let dim = |i: usize| -> Option<usize> {
             usize::try_from(*info.dims.get(i).unwrap_or(&1))
                 .ok()
@@ -123,6 +149,44 @@ impl<'a> Tensor<'a> {
         })
     }
 
+    pub fn name(&self) -> &str {
+        self.name
+    }
+    pub fn ty(&self) -> u32 {
+        self.ty
+    }
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn planes(&self) -> usize {
+        self.planes
+    }
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub fn plane_bytes(&self, plane: usize) -> Result<&'a [u8], String> {
+        if plane >= self.planes {
+            return Err(format!("{}: plane index out of range", self.name));
+        }
+        let size = self.rows * self.row_bytes;
+        let start = plane * size;
+        Ok(&self.bytes[start..start + size])
+    }
+
+    pub fn validate_mul(&self, plane: usize, x: &[f32], out: &[f32]) -> Result<(), String> {
+        if plane >= self.planes || x.len() != self.columns || out.len() != self.rows {
+            return Err(format!(
+                "{}: plane or matrix-vector shape mismatch",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     pub fn row_into(&self, plane: usize, row: usize, out: &mut [f32]) -> Result<(), String> {
         if plane >= self.planes || row >= self.rows || out.len() != self.columns {
             return Err(format!("{}: row or output shape mismatch", self.name));
@@ -139,19 +203,10 @@ impl<'a> Tensor<'a> {
     /// Matrix-vector multiplication for the chosen expert plane (0 for non-MoE).
     /// Exact reference: do not quantize the input activations for dot products.
     pub fn mul(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
-        if expert >= self.planes || x.len() != self.columns || out.len() != self.rows {
-            return Err(format!(
-                "{}: plane or matrix-vector shape mismatch",
-                self.name
-            ));
-        }
-        let start = expert * self.rows * self.row_bytes;
-        let end = start + self.rows * self.row_bytes;
+        self.validate_mul(expert, x, out)?;
+        let bytes = self.plane_bytes(expert)?;
         let mut scratch = Vec::new();
-        for (dst, row) in out
-            .iter_mut()
-            .zip(self.bytes[start..end].chunks_exact(self.row_bytes))
-        {
+        for (dst, row) in out.iter_mut().zip(bytes.chunks_exact(self.row_bytes)) {
             *dst = kernels::dot_row(self.ty, row, x, None, &mut scratch);
         }
         Ok(())

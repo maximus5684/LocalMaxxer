@@ -7,7 +7,7 @@
 //! Both paths use position-independent projections, as in that graph.
 
 use crate::nemochonk_attention::{indexed_attention, AttentionShape, PreparedAttention};
-use crate::nemochonk_weights::WeightStore;
+use crate::nemochonk_weights::{CpuMatVec, MatVec, WeightStore};
 
 /// The flat F32 caches for an MQA layer in a single session. A successful
 /// step advances the implicit position by one; reset starts a new sequence.
@@ -91,6 +91,15 @@ impl MqaCache {
     /// leaves the previously admitted tokens intact. The session must supply
     /// the same model weights and successive inputs for this layer.
     pub fn step(&mut self, weights: &WeightStore, input: &[f32]) -> Result<Vec<f32>, String> {
+        self.step_with_backend(weights, &mut CpuMatVec, input)
+    }
+
+    pub fn step_with_backend(
+        &mut self,
+        weights: &WeightStore,
+        backend: &mut impl MatVec,
+        input: &[f32],
+    ) -> Result<Vec<f32>, String> {
         let position = self.len();
         if position >= self.capacity {
             return Err(format!(
@@ -106,18 +115,21 @@ impl MqaCache {
         let prefix = format!("blk.{}", self.layer);
         let query = project(
             weights,
+            backend,
             &format!("{prefix}.attn_q.weight"),
             input,
             shape.query_heads * shape.head_width,
         )?;
         let key = project(
             weights,
+            backend,
             &format!("{prefix}.attn_k.weight"),
             input,
             shape.head_width,
         )?;
         let value = project(
             weights,
+            backend,
             &format!("{prefix}.attn_v.weight"),
             input,
             shape.head_width,
@@ -125,6 +137,7 @@ impl MqaCache {
 
         let index_key = project(
             weights,
+            backend,
             &format!("{prefix}.indexer.attn_k.weight"),
             input,
             shape.index_width,
@@ -149,12 +162,14 @@ impl MqaCache {
             )?;
             let query = project(
                 weights,
+                backend,
                 &format!("{prefix}.indexer.attn_q_b.weight"),
                 &normalized,
                 index_query_width,
             )?;
             let mut head_weights = project(
                 weights,
+                backend,
                 &format!("{prefix}.indexer.proj.weight"),
                 input,
                 shape.index_heads,
@@ -201,6 +216,7 @@ impl MqaCache {
         .and_then(|attention| {
             project(
                 weights,
+                backend,
                 &format!("{prefix}.attn_output.weight"),
                 &attention.values,
                 self.input_width,
@@ -232,12 +248,13 @@ fn check_finite(name: &str, values: &[f32]) -> Result<(), String> {
 
 fn project(
     weights: &WeightStore,
+    backend: &mut impl MatVec,
     name: &str,
     input: &[f32],
     width: usize,
 ) -> Result<Vec<f32>, String> {
     let mut out = zeros(width)?;
-    weights.tensor(name)?.mul(0, input, &mut out)?;
+    backend.mul(&weights.tensor(name)?, 0, input, &mut out)?;
     check_finite(name, &out)?;
     Ok(out)
 }

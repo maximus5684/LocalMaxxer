@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 unused;
+    F32 x;
+    F32 y;
+    uint cols;
+    uint first_row;
+    uint accumulate;
+    float alpha;
+} p;
+
+shared float red[64];
+
+uint byte_at(uint base, uint offset) {
+    return (p.w.v[base + offset / 4u] >> (8u * (offset % 4u))) & 255u;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + p.first_row;
+    uint blocks = p.cols / 256u;
+    float acc = 0.0;
+    // Each 84-byte Q2_K block has sixteen scale/min bytes, sixty-four
+    // two-bit code bytes, and two FP16 scales. One lane handles 16 values.
+    for (uint j = gl_LocalInvocationID.x; j < p.cols / 16u; j += 64u) {
+        uint block = j / 16u;
+        uint sub = j % 16u;
+        uint base = (row * blocks + block) * 21u;
+        uint scale_min = byte_at(base, sub);
+        vec2 dm = unpackHalf2x16(p.w.v[base + 20u]);
+        float d = dm.x * float(scale_min & 15u);
+        float m = dm.y * float(scale_min >> 4u);
+        uint qbase = 16u + (sub / 8u) * 32u + (sub % 2u) * 16u;
+        uint shift = 2u * ((sub % 8u) / 2u);
+        for (uint i = 0u; i < 16u; ++i) {
+            uint code = (byte_at(base, qbase + i) >> shift) & 3u;
+            acc += (d * float(code) - m) * p.x.v[j * 16u + i];
+        }
+    }
+    float sum = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) red[gl_SubgroupID] = sum;
+        barrier();
+        sum = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) sum += red[i];
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        uint o = gl_WorkGroupID.x;
+        p.y.v[o] = (p.accumulate != 0u ? p.y.v[o] : 0.0) + p.alpha * sum;
+    }
+}
