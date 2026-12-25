@@ -267,6 +267,7 @@ def candidate_args(name, trial_id, root, libs, loader, gid):
             *bind(root / 'candidate', '/trial/candidate'), *bind(root / 'fixture.gguf', '/trial/fixture.gguf'),
             *bind(root / 'radeon.json', '/trial/radeon.json'), *bind(root / 'gate', '/gate'),
             *bind(libs, '/trial-libs'), *bind(loader, '/trial-loader'),
+            *bind(Path('/usr/share/libdrm/amdgpu.ids'), '/usr/share/libdrm/amdgpu.ids'),
             '--entrypoint=/bin/sh', IMAGE, '-ec', GATED, 'gate', '/usr/bin/env',
             'LD_LIBRARY_PATH=/trial-libs', '/trial-loader', '--library-path', '/trial-libs',
             *diagnostic()]
