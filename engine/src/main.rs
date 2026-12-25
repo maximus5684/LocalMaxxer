@@ -14,22 +14,15 @@ mod iqgrid;
 mod json;
 mod kernels;
 mod model;
-#[cfg(test)]
+mod nemochonk;
 mod nemochonk_attention;
-#[cfg(test)]
 mod nemochonk_delta;
-#[cfg(test)]
 mod nemochonk_ffn;
-#[cfg(test)]
 mod nemochonk_gdp;
 mod nemochonk_gguf;
-#[cfg(test)]
 mod nemochonk_mqa;
-#[cfg(test)]
 mod nemochonk_residual;
-#[cfg(test)]
 mod nemochonk_router;
-#[cfg(test)]
 mod nemochonk_weights;
 mod pool;
 mod quant;
@@ -1302,6 +1295,19 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        Some("nemochonk-logits") => {
+            if args.len() < 3 {
+                eprintln!("usage: lmx-engine nemochonk-logits <GGUF> <token IDs...>");
+                std::process::exit(2);
+            }
+            match nemochonk::logits(std::path::Path::new(&args[1]), &args[2..]) {
+                Ok(rows) => println!("{rows}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("inspect-nemochonk") => {
             if args.len() != 2 {
                 eprintln!("usage: lmx-engine inspect-nemochonk <model.gguf | any shard>");
