@@ -125,13 +125,35 @@ the indexer's bypass branch.
 - This establishes a working independent CPU fixture oracle, not a native
   engine parity pass. The native loader, tokenizer, GDP, dense, skip,
   attention, MoE and output paths still need comparison against it.
-- The goldens are greedy token predictions inferred from exact raw-byte
-  output with special-token rendering. They are not floating-point logits,
-  intermediate activations, router selections, index selections or state
-  tensors. Numerical tolerance and per-layer parity remain open.
+- The `oracle.py` goldens are greedy token predictions inferred from exact
+  raw-byte output with special-token rendering. For numeric logits, use
+  the independent libllama program below. Per-layer activations, routing and
+  state comparisons are separate checks.
 - The synthetic dimensions, F32 weights, single GDP group, short context,
   one sequence, score-space routing, and small tokenizer leave real-model
   quantization, multi-group update ordering, multi-sequence/cache handling,
   alternate routing and production tokenizer behavior untested.
 - MTP, vision, generation quality, the full Nano architecture and loading
   or inference of real Nano weights remain outside this fixture.
+
+## Numeric CPU oracle
+
+Compile `logits.cpp` against the unmodified `llama.h` and `ggml/include/`
+headers at commit `db5c03862e5d07b5e29f439287cf682f4a926af2`, and the same
+b13713 CPU release libraries. Here `llama_include` contains the pinned
+headers, `lib` is the extraction directory, and `fixture_dir` is a private
+output directory created in the generation step above.
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -I"$llama_include" \
+    scripts/nemochonk-parity/logits.cpp -L"$lib" -Wl,-rpath,"$lib" \
+    -lllama -lggml -lggml-base -o "$fixture_dir/reference-logits"
+"$fixture_dir/reference-logits" "$lib/libggml-cpu-haswell.so" \
+    "$fixture_dir/fixture.gguf" 1 259 102 35 103 104 105 35 106 107 108 \
+    175 91 137 76 232 1 106 154 > "$fixture_dir/reference.json"
+```
+
+On the tested AVX2/FMA host this reports 19 rows of 260 finite logits, one
+vector after each supplied token, using one CPU thread and F32 K/V. Use
+position and token ID together when comparing local outputs. This command
+does not run LocalMaxxer or establish parity by itself.

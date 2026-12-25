@@ -24,6 +24,8 @@ mod nemochonk_ffn;
 mod nemochonk_gdp;
 mod nemochonk_gguf;
 #[cfg(test)]
+mod nemochonk_mqa;
+#[cfg(test)]
 mod nemochonk_residual;
 #[cfg(test)]
 mod nemochonk_router;
