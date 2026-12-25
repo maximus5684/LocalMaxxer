@@ -23,6 +23,7 @@ mod nemochonk_gguf;
 mod nemochonk_mqa;
 mod nemochonk_residual;
 mod nemochonk_router;
+mod nemochonk_vk;
 mod nemochonk_weights;
 mod pool;
 mod quant;
@@ -1328,6 +1329,24 @@ fn main() {
                 std::process::exit(2);
             }
             match nemochonk::logits(std::path::Path::new(&args[1]), &args[2..]) {
+                Ok(rows) => println!("{rows}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("nemochonk-vk-logits") => {
+            if args.len() < 5 {
+                eprintln!("usage: lmx-engine nemochonk-vk-logits <GGUF> <GPU index> <GPU budget bytes> <token IDs...>");
+                std::process::exit(2);
+            }
+            let result = args[2].parse::<usize>().map_err(|_| "invalid GPU index".to_string())
+                .and_then(|index| {
+                    let budget = args[3].parse::<u64>().map_err(|_| "invalid GPU budget bytes".to_string())?;
+                    nemochonk_vk::logits(std::path::Path::new(&args[1]), index, budget, &args[4..])
+                });
+            match result {
                 Ok(rows) => println!("{rows}"),
                 Err(e) => {
                     eprintln!("error: {e}");
