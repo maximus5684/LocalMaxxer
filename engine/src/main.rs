@@ -19,6 +19,11 @@ mod nemochonk_attention;
 #[cfg(test)]
 mod nemochonk_delta;
 #[cfg(test)]
+mod nemochonk_ffn;
+#[cfg(test)]
+mod nemochonk_gdp;
+mod nemochonk_gguf;
+#[cfg(test)]
 mod nemochonk_residual;
 #[cfg(test)]
 mod nemochonk_router;
@@ -1295,6 +1300,38 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        Some("inspect-nemochonk") => {
+            if args.len() != 2 {
+                eprintln!("usage: lmx-engine inspect-nemochonk <model.gguf | any shard>");
+                std::process::exit(2);
+            }
+            match gguf::Model::open(&args[1]).and_then(|m| {
+                let trunk = nemochonk_gguf::TextTrunk::admit(&m)?;
+                let topology = &trunk.topology;
+                let bytes: u64 = trunk.weights().map(|w| w.tensor.n_bytes).sum();
+                let embedding = trunk.weight("token_embd.weight").ok_or("no embedding owner")?;
+                Ok(Json::obj()
+                    .set("architecture", nemochonk_gguf::ARCHITECTURE)
+                    .set("status", "weight-directory-admitted")
+                    .set("physical_blocks", topology.physical_block_count())
+                    .set("sublayers", topology.sublayer_count())
+                    .set("tensors", trunk.weight_count())
+                    .set("tensor_bytes", bytes as f64)
+                    .set("context_length", topology.context_length)
+                    .set("vocab_size", topology.vocabulary_size)
+                    .set("rms_epsilon", f64::from(topology.rms_epsilon))
+                    .set("indexer_norm_epsilon", f64::from(topology.indexer_norm_epsilon))
+                    .set("relu_clamp", f64::from(nemochonk_gguf::RELU_CLAMP))
+                    .set("gdp_l2_epsilon", f64::from(nemochonk_gguf::GDP_L2_NORM_EPSILON))
+                    .set("embedding_shard", embedding.shard.path.display().to_string()))
+            }) {
+                Ok(info) => println!("{info}"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("meta") => match (args.get(1), args.get(2)) {
             (Some(p), Some(key)) => match gguf::Gguf::open(p) {
                 Ok(g) => match g.get(key) {
