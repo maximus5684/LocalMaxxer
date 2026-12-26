@@ -59,7 +59,8 @@ impl NanoPrefillAdvice {
             let Some((block, suffix)) = info.name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else { continue };
             if !block.bytes().all(|b| b.is_ascii_digit()) || block.is_empty()
                 || !matches!(suffix, "ffn_up_exps.weight" | "ffn_down_exps.weight")
-                || !matches!(info.ggml_type, 10 | 39) || info.dims.len() != 3 {
+                || !matches!(info.ggml_type, 10 | 39)
+                || !matches!(info.dims.as_slice(), [_, _, _] | [_, _, _, 1]) {
                 continue;
             }
             // Bound VMA splitting and syscall count; the catalog model has 40 blocks.
@@ -1148,6 +1149,12 @@ mod nano_prefix_tests {
                 tensor("blk.1.ffn_up_exps.weight", 0, 4096, 4096),
             ],
         };
+        assert_eq!(NanoPrefillAdvice::ranges(&header), Some(vec![4096..4640, 5120..5456]));
+        // The actual published Q2_K has a padded fourth dimension of 1.
+        header.tensors[0].dims.push(1);
+        header.tensors[1].dims.push(1);
+        header.tensors[2].dims = vec![256, 2, 2, 2];
+        header.tensors[2].name = "blk.1.ffn_down_exps.weight".into();
         assert_eq!(NanoPrefillAdvice::ranges(&header), Some(vec![4096..4640, 5120..5456]));
         header.path = "nano-00001-of-00002.gguf".into();
         assert!(NanoPrefillAdvice::ranges(&header).is_none());
