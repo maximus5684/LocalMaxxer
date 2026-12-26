@@ -108,6 +108,9 @@ impl NanoSession {
     fn counts(&self) -> [u64; 4] {
         match self { Self::Cpu(_) => [0; 4], Self::Vulkan(s, _) => s.backend().generation_counts() }
     }
+    fn phase_profile(&self) -> Option<crate::nemochonk_vk::Profile> {
+        match self { Self::Cpu(_) => None, Self::Vulkan(s, _) => Some(s.backend().phase_profile()) }
+    }
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -955,6 +958,27 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
     nano_turn_ids(nano, &engine.tok, &ids, params, cancel, emit)
 }
 
+// Linux process-wide counters corroborate storage traffic; they do not
+// identify which tensor was touched or measure time blocked on I/O.
+fn nano_profile_io() -> Option<[u64; 3]> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<_> = rest.split_whitespace().collect();
+    let minor = fields.get(7)?.parse().ok()?;
+    let major = fields.get(9)?.parse().ok()?;
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    let bytes = io.lines().find_map(|line| line.strip_prefix("read_bytes:"))?.trim().parse().ok()?;
+    Some([minor, major, bytes])
+}
+
+fn nano_profile_io_delta(before: Option<[u64; 3]>, after: Option<[u64; 3]>) -> Json {
+    match (before, after) {
+        (Some([mi, ma, rd]), Some([mi2, ma2, rd2])) if mi2 >= mi && ma2 >= ma && rd2 >= rd => Json::obj()
+            .set("minor_faults", mi2-mi).set("major_faults", ma2-ma).set("read_bytes", rd2-rd),
+        _ => Json::obj().set("unavailable", true),
+    }
+}
+
 fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 4]), String> {
     let mut sequence = nano.sequence.lock().map_err(|_| "NemoChonk session lock is poisoned; unload and reload the model")?;
     // Only publish a prefix again after an uninterrupted, successful turn.
@@ -967,6 +991,8 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
     let room = nano.context - ids.len();
     let max_tokens = params.max_tokens.min(room);
     let before = session.counts();
+    let profile_before = session.phase_profile();
+    let io_before = profile_before.and_then(|_| nano_profile_io());
     let delta = |after: [u64; 4]| std::array::from_fn(|i| after[i] - before[i]);
     let start = Instant::now();
     let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
@@ -992,11 +1018,14 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
         prefix.step(session, t)?;
     }
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let profile_after_prefill = session.phase_profile();
+    let io_after_prefill = profile_after_prefill.and_then(|_| nano_profile_io());
     let first = Instant::now();
     let mut rng = start.elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
     let mut decoder = StreamDecoder::default();
     let mut thinking = false;
     let mut think_n = 0;
+    let mut decode_steps = 0u64;
     while turn.n < max_tokens {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
@@ -1033,12 +1062,21 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
             // Stop tokens and the last emitted token at the generation limit
             // are not consumed by the session. Record only successful steps.
             prefix.step(session, t)?;
+            decode_steps += 1;
         }
     }
     turn.cancelled |= cancel.load(Ordering::Relaxed);
     turn.full = !turn.cancelled && turn.n == room && room < params.max_tokens;
     turn.secs = first.elapsed().as_secs_f64();
     let counts = delta(session.counts());
+    if let (Some(before), Some(prefill), Some(end)) = (profile_before, profile_after_prefill, session.phase_profile()) {
+        eprintln!("NANO_PHASE_PROFILE {}", Json::obj()
+            .set("prefill_steps", ids.len() - turn.reused).set("decode_steps", decode_steps)
+            .set("prefill_s", turn.ttft_ms / 1000.).set("decode_s", turn.secs)
+            .set("prefill_io", nano_profile_io_delta(io_before, io_after_prefill))
+            .set("decode_io", nano_profile_io_delta(io_after_prefill, nano_profile_io()))
+            .set("prefill", prefill.interval(before)).set("decode", end.interval(prefill)));
+    }
     if !turn.cancelled {
         sequence.committed = Some(prefix);
     }
