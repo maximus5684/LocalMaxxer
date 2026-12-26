@@ -1,4 +1,5 @@
 //! Read-only tensor access and the NemoChonk projection interface.
+use crate::nemochonk_router::RoutedExpert;
 use crate::{gguf, kernels, os::MappedFile, quant};
 use std::{collections::HashMap, path::Path};
 
@@ -88,6 +89,22 @@ pub trait MatVec {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), String>;
+
+    fn batches_expert_ups(&self) -> bool {
+        false
+    }
+
+    /// Batch only a consecutive already-resident prefix from this tensor.
+    /// Return zero to leave all projections to the original scalar order.
+    fn resident_expert_ups(
+        &mut self,
+        _tensor: &Tensor<'_>,
+        _routes: &[RoutedExpert],
+        _input: &[f32],
+        _out: &mut Vec<f32>,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 pub struct CpuMatVec;

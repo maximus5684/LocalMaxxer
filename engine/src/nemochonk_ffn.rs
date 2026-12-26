@@ -1,6 +1,6 @@
 //! Scalar CPU composition of Nano's gateless dense and latent/shared FFNs.
 
-use crate::nemochonk_router::{select_routed_experts, RouterError};
+use crate::nemochonk_router::{select_routed_experts, RoutedExpert, RouterError};
 
 /// Identifies a matrix in the current block. Expert IDs are checkpoint IDs,
 /// independent of the rank slots returned by the router.
@@ -37,16 +37,36 @@ pub enum FfnError<E> {
     Linear { matrix: Matrix, source: E },
 }
 
-/// Reusable, single-token scratch. Only one expert's intermediate and output
-/// are needed at a time. The closure receives exact input/output widths and
-/// must overwrite every output element with the identified matrix-vector product.
-/// It can capture block weights or a cached execution backend.
+pub(crate) trait FfnProjection<E> {
+    fn project(&mut self, matrix: Matrix, input: &[f32], out: &mut [f32]) -> Result<(), E>;
+
+    /// Optionally fill `out` with a prefix of already-resident expert ups in
+    /// rank order. Zero leaves the next route entirely on the scalar path.
+    fn resident_expert_ups(
+        &mut self,
+        _routes: &[RoutedExpert],
+        _input: &[f32],
+        _out: &mut Vec<f32>,
+    ) -> Result<usize, E> {
+        Ok(0)
+    }
+}
+
+impl<E, F: FnMut(Matrix, &[f32], &mut [f32]) -> Result<(), E>> FfnProjection<E> for F {
+    fn project(&mut self, matrix: Matrix, input: &[f32], out: &mut [f32]) -> Result<(), E> {
+        self(matrix, input, out)
+    }
+}
+
+/// Reusable, single-token scratch. Expert downs run one at a time; only a
+/// backend using a resident up-wave grows the extra host scratch.
 #[derive(Default)]
 pub struct FfnWorkspace {
     logits: Vec<f32>,
     latent: Vec<f32>,
     combined: Vec<f32>,
     expert_output: Vec<f32>,
+    expert_ups: Vec<f32>,
     hidden: Vec<f32>,
     result: Vec<f32>,
     shared: Vec<f32>,
@@ -71,14 +91,16 @@ fn check_finite<E>(values: &[f32]) -> Result<(), FfnError<E>> {
 }
 
 fn project<E>(
-    linear: &mut impl FnMut(Matrix, &[f32], &mut [f32]) -> Result<(), E>,
+    linear: &mut impl FfnProjection<E>,
     matrix: Matrix,
     input: &[f32],
     output: &mut [f32],
 ) -> Result<(), FfnError<E>> {
     // Detect incomplete writes as well as nonfinite backend results.
     output.fill(f32::NAN);
-    linear(matrix, input, output).map_err(|source| FfnError::Linear { matrix, source })?;
+    linear
+        .project(matrix, input, output)
+        .map_err(|source| FfnError::Linear { matrix, source })?;
     check_finite(output)
 }
 
@@ -94,13 +116,13 @@ fn activate(hidden: &mut [f32]) {
 
 impl FfnWorkspace {
     /// Dense FFN on the normalized FFN input. Publishes output on success.
-    pub fn dense<E>(
+    pub(crate) fn dense<E>(
         &mut self,
         model_width: usize,
         hidden_width: usize,
         input: &[f32],
         output: &mut [f32],
-        linear: &mut impl FnMut(Matrix, &[f32], &mut [f32]) -> Result<(), E>,
+        linear: &mut impl FfnProjection<E>,
     ) -> Result<(), FfnError<E>> {
         if model_width == 0
             || hidden_width == 0
@@ -124,7 +146,7 @@ impl FfnWorkspace {
     /// reads, the router correction bias and the latent RMS weight/epsilon.
     /// Publishes the combined model-width output on success.
     #[allow(clippy::too_many_arguments)]
-    pub fn moe<E>(
+    pub(crate) fn moe<E>(
         &mut self,
         shape: MoeShape,
         shortcut: &[f32],
@@ -134,7 +156,7 @@ impl FfnWorkspace {
         latent_norm: &[f32],
         epsilon: f32,
         output: &mut [f32],
-        linear: &mut impl FnMut(Matrix, &[f32], &mut [f32]) -> Result<(), E>,
+        linear: &mut impl FfnProjection<E>,
     ) -> Result<(), FfnError<E>> {
         let MoeShape {
             model_width,
@@ -179,24 +201,44 @@ impl FfnWorkspace {
             .map_err(FfnError::Router)?;
         project(linear, Matrix::LatentLower, shortcut, &mut self.latent)?;
         self.combined.fill(0.0);
-        let hidden = &mut self.hidden[..expert_width];
-        for route in routes {
-            project(
-                linear,
-                Matrix::ExpertUp(route.expert_id),
-                &self.latent,
-                hidden,
-            )?;
-            activate(hidden);
-            project(
-                linear,
-                Matrix::ExpertDown(route.expert_id),
-                hidden,
-                &mut self.expert_output,
-            )?;
-            for (sum, &value) in self.combined.iter_mut().zip(&self.expert_output) {
-                *sum += route.weight * value;
+        let mut remaining = routes.as_slice();
+        while let Some(first) = remaining.first() {
+            let matrix = Matrix::ExpertUp(first.expert_id);
+            let batched = if remaining.len() >= 2 {
+                linear
+                    .resident_expert_ups(remaining, &self.latent, &mut self.expert_ups)
+                    .map_err(|source| FfnError::Linear { matrix, source })?
+            } else {
+                0
+            };
+            if batched > remaining.len()
+                || (batched != 0 && batched.checked_mul(expert_width) != Some(self.expert_ups.len()))
+            {
+                return Err(FfnError::InvalidShape);
             }
+            let count = batched.max(1);
+            for (slot, route) in remaining[..count].iter().enumerate() {
+                let hidden = if batched == 0 {
+                    let hidden = &mut self.hidden[..expert_width];
+                    project(linear, matrix, &self.latent, hidden)?;
+                    hidden
+                } else {
+                    let hidden = &mut self.expert_ups[slot * expert_width..(slot + 1) * expert_width];
+                    check_finite(hidden)?;
+                    hidden
+                };
+                activate(hidden);
+                project(
+                    linear,
+                    Matrix::ExpertDown(route.expert_id),
+                    hidden,
+                    &mut self.expert_output,
+                )?;
+                for (sum, &value) in self.combined.iter_mut().zip(&self.expert_output) {
+                    *sum += route.weight * value;
+                }
+            }
+            remaining = &remaining[count..];
         }
         check_finite(&self.combined)?;
         // Match the residual reference's wider accumulation for RMS reduction.

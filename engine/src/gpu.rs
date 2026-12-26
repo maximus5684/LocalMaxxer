@@ -580,8 +580,12 @@ impl Gpu {
         Ok(out)
     }
 
-    // Finish a matvec in the same command buffer as its staged activation.
-    // For oversized results, subsequent chunks reuse staging after each wait.
+    pub(crate) fn matvec_staging_width(&self) -> usize {
+        (self.staging_capacity / 4) as usize
+    }
+
+    // Finish a matvec or up-wave in the same command buffer as its staged
+    // activation. Oversized results reuse staging after each wait.
     pub fn download_f32_into(&mut self, src: vk::Buffer, src_off: u64, out: &mut [f32]) -> Result<(), String> {
         let (sbuf, sptr) = {
             let s = self.staging.as_ref().unwrap();

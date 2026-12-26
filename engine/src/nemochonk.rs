@@ -2,11 +2,12 @@
 
 use crate::json::Json;
 use crate::nemochonk_attention::AttentionShape;
-use crate::nemochonk_ffn::{FfnWorkspace, Matrix, MoeShape};
+use crate::nemochonk_ffn::{FfnProjection, FfnWorkspace, Matrix, MoeShape};
 use crate::nemochonk_gdp::{GdpState, GdpWeights, ProjectedToken};
 use crate::nemochonk_gguf::{FfnKind, GdpShape, MixerKind, TextTrunk, Topology};
 use crate::nemochonk_mqa::MqaCache;
 use crate::nemochonk_residual::WideResidual;
+use crate::nemochonk_router::RoutedExpert;
 use crate::nemochonk_weights::{CpuMatVec, MatVec, Tensor, WeightStore};
 use std::path::Path;
 
@@ -224,8 +225,9 @@ impl<B: MatVec> Session<B> {
                     eps,
                     &mut input,
                 )?;
-                let mut linear = |matrix, x: &[f32], out: &mut [f32]| {
-                    block.linear(&mut self.backend, matrix, x, out)
+                let mut linear = BlockFfn {
+                    block: &block,
+                    backend: &mut self.backend,
                 };
                 match layer.ffn {
                     FfnKind::None => unreachable!(),
@@ -306,6 +308,34 @@ fn stream_vector(tensor: &Tensor<'_>) -> Result<[f32; 3], String> {
     tensor.row_into(0, 0, &mut values)?;
     finite("residual stream weight", &values)?;
     Ok(values)
+}
+
+struct BlockFfn<'a, 'w, B> {
+    block: &'a BlockWeights<'w>,
+    backend: &'a mut B,
+}
+
+impl<B: MatVec> FfnProjection<String> for BlockFfn<'_, '_, B> {
+    fn project(&mut self, matrix: Matrix, input: &[f32], out: &mut [f32]) -> Result<(), String> {
+        self.block.linear(self.backend, matrix, input, out)
+    }
+
+    fn resident_expert_ups(
+        &mut self,
+        routes: &[RoutedExpert],
+        input: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<usize, String> {
+        if !self.backend.batches_expert_ups() {
+            return Ok(0);
+        }
+        self.backend.resident_expert_ups(
+            &self.block.tensor("ffn_up_exps.weight")?,
+            routes,
+            input,
+            out,
+        )
+    }
 }
 
 struct BlockWeights<'a> {

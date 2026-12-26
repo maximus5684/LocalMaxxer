@@ -1,10 +1,12 @@
 //! Vulkan projection backend for the native Nano graph. Recurrent state,
 //! attention, routing, normalization and residual updates stay on the CPU.
 //! A session owns one fixed weight arena and admits routed planes on second use.
+//! Set LMX_NANO_VULKAN_EXPERT_BATCH=1 at engine launch to opt into resident up-waves.
 
 use crate::gpu::{self, Gpu, GpuWeight};
 use crate::json::Json;
 use crate::nemochonk::{self, Session};
+use crate::nemochonk_router::RoutedExpert;
 use crate::nemochonk_weights::{MatVec, Tensor, WeightStore};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +16,16 @@ const ARENA_ALIGN: u64 = 256;
 // Vulkan guarantees at least this many workgroups along x. The baseline
 // kernels dispatch one workgroup per row, including for large vocabularies.
 const ROWS_PER_DISPATCH: usize = 65_535;
+const MAX_UP_WAVE: usize = 10;
+
+fn up_wave_capacity(tensor: &Tensor<'_>, output_width: usize, staging_width: usize) -> usize {
+    if tensor.columns() > staging_width {
+        return 0;
+    }
+    // A single contiguous readback may reuse the upload's staging range
+    // after its transfer reads; it need not fit alongside the activation.
+    output_width.min(staging_width) / tensor.rows()
+}
 
 fn routed(name: &str) -> bool {
     name.ends_with(".ffn_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
@@ -184,6 +196,18 @@ pub(crate) trait ProjectionDevice {
         input: &[f32],
         out: &mut [f32],
     ) -> Result<(), String>;
+
+    fn up_wave_limit(&self, tensor: &Tensor<'_>) -> usize;
+
+    /// One device submission with one shared input and consecutive,
+    /// nonoverlapping rows per weight in `out`.
+    fn multiply_batch(
+        &mut self,
+        weights: &[(&Self::Weight, usize)],
+        tensor: &Tensor<'_>,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String>;
 }
 
 enum Placement<W> {
@@ -208,6 +232,7 @@ pub(crate) struct Hybrid<D: ProjectionDevice> {
     resident_bytes: u64,
     packed_cpu_calls: u64,
     packed_cpu: bool,
+    batch_expert_ups: bool,
 }
 
 impl<D: ProjectionDevice> Hybrid<D> {
@@ -221,6 +246,7 @@ impl<D: ProjectionDevice> Hybrid<D> {
             resident_bytes: 0,
             packed_cpu_calls: 0,
             packed_cpu: std::env::var_os("LMX_NANO_EXACT_CPU").is_none(),
+            batch_expert_ups: false,
         }
     }
 }
@@ -283,6 +309,81 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
         }
         Ok(())
     }
+
+    fn batches_expert_ups(&self) -> bool {
+        self.batch_expert_ups
+    }
+
+    fn resident_expert_ups(
+        &mut self,
+        tensor: &Tensor<'_>,
+        routes: &[RoutedExpert],
+        input: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<usize, String> {
+        if !self.batch_expert_ups || !tensor.name().ends_with(".ffn_up_exps.weight") {
+            return Ok(0);
+        }
+        let limit = routes
+            .len()
+            .min(MAX_UP_WAVE)
+            .min(self.device.up_wave_limit(tensor));
+        if limit < 2 {
+            return Ok(0);
+        }
+        let mut key = (tensor.name().to_owned(), routes[0].expert_id);
+        let resident = |key: &(String, usize)| match &self.planes.get(key)?.placement {
+            Placement::Device { weight, .. } => Some(weight),
+            _ => None,
+        };
+        let Some(first) = resident(&key) else {
+            return Ok(0);
+        };
+        let mut batch = [(first, key.1); MAX_UP_WAVE];
+        let mut count = 1;
+        for route in &routes[1..limit] {
+            key.1 = route.expert_id;
+            let Some(weight) = resident(&key) else {
+                break;
+            };
+            batch[count] = (weight, key.1);
+            count += 1;
+        }
+        // Never call admit or skip over a cold route. Its up/down pair still
+        // runs through the original scalar path in route order.
+        if count < 2 {
+            return Ok(0);
+        }
+        let width = tensor
+            .rows()
+            .checked_mul(count)
+            .ok_or("expert up-wave size overflow")?;
+        out.try_reserve(width.saturating_sub(out.len()))
+            .map_err(|e| format!("expert up-wave host scratch: {e}"))?;
+        out.resize(width, f32::NAN);
+        out.fill(f32::NAN);
+        self.device
+            .multiply_batch(&batch[..count], tensor, input, out)
+            .map_err(|e| format!("{} resident up-wave: {e}", tensor.name()))?;
+        for (route, output) in routes[..count].iter().zip(out.chunks_exact(tensor.rows())) {
+            if output.iter().any(|v| !v.is_finite()) {
+                return Err(format!(
+                    "{} plane {}: non-finite Vulkan matvec output",
+                    tensor.name(),
+                    route.expert_id
+                ));
+            }
+        }
+        for route in &routes[..count] {
+            key.1 = route.expert_id;
+            self.planes
+                .get_mut(&key)
+                .expect("batched plane was resident")
+                .device_calls += 1;
+        }
+        self.device_calls += count as u64;
+        Ok(count)
+    }
 }
 
 pub(crate) struct VulkanDevice {
@@ -296,10 +397,12 @@ pub(crate) struct VulkanDevice {
     output_buffer: vk::Buffer,
     output_width: usize,
     dispatches: u64,
+    up_wave_submissions: u64,
+    up_wave_projections: u64,
 }
 
 // The device, mapped staging memory and command buffers are owned by this
-// value. All access is exclusive and each matvec submits and waits before
+// value. All access is exclusive and each matvec or up-wave waits before
 // returning; no pointer to mapped memory escapes the Gpu.
 unsafe impl Send for VulkanDevice {}
 
@@ -322,14 +425,54 @@ impl ProjectionDevice for VulkanDevice {
         &mut self,
         weight: &GpuWeight,
         _: &Tensor<'_>,
-        _: usize,
+        plane: usize,
         input: &[f32],
         out: &mut [f32],
     ) -> Result<(), String> {
-        if input.len() != weight.cols
-            || out.len() != weight.rows
+        self.run_matvecs(&[(weight, plane)], input, out)
+    }
+
+    fn up_wave_limit(&self, tensor: &Tensor<'_>) -> usize {
+        up_wave_capacity(tensor, self.output_width, self.gpu.matvec_staging_width())
+    }
+
+    fn multiply_batch(
+        &mut self,
+        weights: &[(&GpuWeight, usize)],
+        tensor: &Tensor<'_>,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        if weights.len() < 2 || weights.len() > self.up_wave_limit(tensor) {
+            return Err("Vulkan up-wave does not fit one submission".into());
+        }
+        self.run_matvecs(weights, input, out)?;
+        self.up_wave_submissions += 1;
+        self.up_wave_projections += weights.len() as u64;
+        if self.up_wave_submissions == 1 {
+            eprintln!(
+                "lmx: Nano Vulkan first resident expert up-wave completed ({} projections, one submission)",
+                weights.len()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl VulkanDevice {
+    fn run_matvecs(
+        &mut self,
+        weights: &[(&GpuWeight, usize)],
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let rows = weights[0].0.rows;
+        if rows.checked_mul(weights.len()) != Some(out.len())
             || input.len() > self.input_width
             || out.len() > self.output_width
+            || weights
+                .iter()
+                .any(|(weight, _)| weight.rows != rows || weight.cols != input.len())
         {
             return Err("Vulkan scratch or weight shape mismatch".into());
         }
@@ -350,25 +493,37 @@ impl ProjectionDevice for VulkanDevice {
             f32::NAN.to_bits(),
         );
         self.gpu.barrier();
-        for first in (0..out.len()).step_by(ROWS_PER_DISPATCH) {
-            let rows = (out.len() - first).min(ROWS_PER_DISPATCH);
-            gpu::mv(
-                &mut self.gpu,
-                weight,
-                self.input_addr,
-                self.output_addr + (first * 4) as u64,
-                first,
-                rows,
-                false,
-                1.0,
-            );
+        for (slot, &(weight, _)) in weights.iter().enumerate() {
+            for first in (0..rows).step_by(ROWS_PER_DISPATCH) {
+                gpu::mv(
+                    &mut self.gpu,
+                    weight,
+                    self.input_addr,
+                    self.output_addr + ((slot * rows + first) * 4) as u64,
+                    first,
+                    (rows - first).min(ROWS_PER_DISPATCH),
+                    false,
+                    1.0,
+                );
+            }
         }
         self.gpu.download_f32_into(self.output_buffer, 0, out)?;
         if out.iter().any(|v| !v.is_finite()) {
             return Err("Vulkan matvec returned non-finite or unwritten rows".into());
         }
-        self.dispatches += out.len().div_ceil(ROWS_PER_DISPATCH) as u64;
+        self.dispatches += (weights.len() * rows.div_ceil(ROWS_PER_DISPATCH)) as u64;
         Ok(())
+    }
+}
+
+impl Drop for VulkanDevice {
+    fn drop(&mut self) {
+        if self.up_wave_submissions != 0 {
+            eprintln!(
+                "lmx: Nano Vulkan resident expert up-wave totals: {} submissions, {} projections",
+                self.up_wave_submissions, self.up_wave_projections
+            );
+        }
     }
 }
 
@@ -403,8 +558,16 @@ impl VulkanBackend {
             output_buffer,
             output_width,
             dispatches: 0,
+            up_wave_submissions: 0,
+            up_wave_projections: 0,
         };
-        Ok(Self::new(device, plan))
+        let mut backend = Self::new(device, plan);
+        backend.batch_expert_ups =
+            std::env::var_os("LMX_NANO_VULKAN_EXPERT_BATCH").is_some_and(|v| v == "1");
+        if backend.batch_expert_ups {
+            eprintln!("lmx: Nano Vulkan resident expert up-wave batching enabled");
+        }
+        Ok(backend)
     }
 
     pub(crate) fn device_label(&self) -> &str {
@@ -439,7 +602,16 @@ impl VulkanBackend {
                     "allocated_vulkan_memory_bytes",
                     self.device.gpu.allocated_bytes(),
                 )
-                .set("gpu_dispatches", self.device.dispatches),
+                .set("gpu_dispatches", self.device.dispatches)
+                .set("resident_expert_up_batch_enabled", self.batch_expert_ups)
+                .set(
+                    "resident_expert_up_batch_submissions",
+                    self.device.up_wave_submissions,
+                )
+                .set(
+                    "resident_expert_up_batched_projections",
+                    self.device.up_wave_projections,
+                ),
         )
     }
 
@@ -579,6 +751,9 @@ mod tests {
     struct CpuDevice {
         uploads: Vec<(String, usize)>,
         calls: u64,
+        batches: Vec<usize>,
+        scratch: Option<(usize, usize)>,
+        omit_batch_tail: bool,
         fail: bool,
     }
 
@@ -610,6 +785,33 @@ mod tests {
             self.calls += 1;
             tensor.mul(plane, input, out)
         }
+
+        fn up_wave_limit(&self, tensor: &Tensor<'_>) -> usize {
+            self.scratch.map_or(MAX_UP_WAVE, |(output, staging)| {
+                up_wave_capacity(tensor, output, staging)
+            })
+        }
+
+        fn multiply_batch(
+            &mut self,
+            weights: &[(&Self::Weight, usize)],
+            tensor: &Tensor<'_>,
+            input: &[f32],
+            out: &mut [f32],
+        ) -> Result<(), String> {
+            assert!(weights.len() >= 2);
+            assert_eq!(out.len(), weights.len() * tensor.rows());
+            self.batches.push(weights.len());
+            let write_count = weights.len() - usize::from(self.omit_batch_tail);
+            for (&(weight, plane), output) in weights[..write_count]
+                .iter()
+                .zip(out.chunks_exact_mut(tensor.rows()))
+            {
+                assert_eq!(weight, &(tensor.name().to_owned(), plane));
+                tensor.mul(plane, input, output)?;
+            }
+            Ok(())
+        }
     }
 
     fn info(name: &str, ty: u32, cols: u64, rows: u64, planes: u64) -> TensorInfo {
@@ -622,6 +824,53 @@ mod tests {
             n_elements: cols * rows * planes,
             n_bytes: cols / block * bytes * rows * planes,
         }
+    }
+
+    #[test]
+    fn up_wave_stops_at_cold_plane_and_does_not_count_incomplete_results() {
+        let info = info("blk.0.ffn_up_exps.weight", 0, 2, 2, 5);
+        let bytes: Vec<_> = (1..=20).flat_map(|x| (x as f32).to_le_bytes()).collect();
+        let tensor = Tensor::new(&info, &bytes).unwrap();
+        let candidate = Candidate {
+            name: info.name.clone(),
+            planes: 5,
+            bytes_per_plane: 256,
+        };
+        let mut backend = Hybrid::new(CpuDevice::default(), Plan::new(&[candidate], 1280));
+        backend.batch_expert_ups = true;
+        let input = [2.0, -1.0];
+        let mut scalar = [0.0; 2];
+        for plane in [0, 1, 3, 4] {
+            for _ in 0..2 {
+                backend.mul(&tensor, plane, &input, &mut scalar).unwrap();
+            }
+        }
+        let routes = [4, 0, 2, 1, 3].map(|expert_id| RoutedExpert { expert_id, weight: 0.2 });
+        let mut out = Vec::new();
+        // Each of these limits independently rules out a pair. Neither case
+        // reaches the device batch entry point or consumes any placement.
+        for (output, staging) in [(3, 10), (10, 3), (10, 1)] {
+            backend.device.scratch = Some((output, staging));
+            assert_eq!(backend.resident_expert_ups(&tensor, &routes, &input, &mut out).unwrap(), 0);
+        }
+        assert!(out.is_empty() && backend.device.batches.is_empty());
+        backend.device.scratch = Some((10, 10));
+        assert_eq!(backend.resident_expert_ups(&tensor, &routes, &input, &mut out).unwrap(), 2);
+        assert_eq!(out, [16.0, 18.0, 0.0, 2.0]);
+        assert_eq!(backend.device.batches, [2]);
+        assert_eq!(backend.device_calls, 6);
+        assert_eq!(backend.cpu_calls, 4);
+        assert_eq!(backend.plan.expert_remaining, 256);
+        assert!(!backend.planes.contains_key(&(info.name.clone(), 2)));
+        backend.mul(&tensor, 2, &input, &mut scalar).unwrap();
+        assert_eq!(scalar, [8.0, 10.0]);
+        assert_eq!(backend.cpu_calls, 5);
+        assert_eq!(backend.plan.expert_remaining, 256);
+        backend.device.omit_batch_tail = true;
+        let err = backend.resident_expert_ups(&tensor, &routes, &input, &mut out).unwrap_err();
+        assert!(err.contains("plane 0: non-finite"), "{err}");
+        assert_eq!(backend.device_calls, 6);
+        assert_eq!(backend.device.uploads.len(), 4);
     }
 
     #[test]
@@ -862,5 +1111,50 @@ mod tests {
             Placement::Device { .. }
         ));
         eprintln!("CPU-injected backend: {} simulated device calls, {} native CPU calls, {} of {} planned arena bytes resident", backend.device_calls, backend.cpu_calls, backend.resident_bytes, backend.plan.arena_bytes);
+    }
+
+    #[test]
+    #[ignore = "requires LMX_NEMOCHONK_REFERENCE_GGUF"]
+    fn session_batches_resident_expert_ups_without_changing_logits_or_placement() {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("LMX_NEMOCHONK_REFERENCE_GGUF").unwrap());
+        let tokens = [
+            1, 259, 102, 35, 103, 104, 105, 35, 106, 107, 108, 175, 91, 137, 76, 232, 1, 106, 154,
+        ];
+        for cap in [256 * 1024, 2 * 1024 * 1024] {
+            let open_session = |batch_expert_ups| {
+                Session::open_with_backend(&path, tokens.len(), |store, _| {
+                    let (candidates, _, output_width) = candidates(store)?;
+                    let device = CpuDevice {
+                        scratch: Some((output_width, 8_192)),
+                        ..CpuDevice::default()
+                    };
+                    let mut backend = Hybrid::new(device, Plan::new(&candidates, cap));
+                    backend.batch_expert_ups = batch_expert_ups;
+                    Ok(backend)
+                })
+                .unwrap()
+            };
+            let mut scalar = open_session(false);
+            let mut candidate = open_session(true);
+            let expected = nemochonk::fixed_logits(&mut scalar, &tokens).unwrap();
+            let actual = nemochonk::fixed_logits(&mut candidate, &tokens).unwrap();
+            assert_eq!(actual, expected);
+            let (scalar, candidate) = (scalar.backend(), candidate.backend());
+            assert_eq!(candidate.device.uploads, scalar.device.uploads);
+            assert_eq!(
+                candidate.placement_report(Json::obj()),
+                scalar.placement_report(Json::obj())
+            );
+            assert_eq!(candidate.plan.expert_remaining, scalar.plan.expert_remaining);
+            assert_eq!(scalar.device_calls, scalar.device.calls);
+            let batched: usize = candidate.device.batches.iter().sum();
+            assert_eq!(candidate.device_calls - candidate.device.calls, batched as u64);
+            assert!(batched >= 2, "normal Session did not send resident expert ups to the batched device boundary at cap {cap}");
+            eprintln!(
+                "arena cap {cap}: {} injected batch submissions covered {batched} routed up projections",
+                candidate.device.batches.len()
+            );
+        }
     }
 }
