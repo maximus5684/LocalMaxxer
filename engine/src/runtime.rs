@@ -30,15 +30,65 @@ struct LegacyEngine {
 struct NanoEngine {
     path: PathBuf,
     context: usize,
-    sequence: std::sync::Mutex<NanoSequence>,
+    sequence: std::sync::Mutex<NanoSession>,
+    device: Option<String>,
     stops: Vec<u32>,
     think_start: u32,
     think_end: u32,
 }
 
-struct NanoSequence {
-    session: crate::nemochonk::Session,
-    fresh: bool,
+enum NanoSession {
+    Cpu(crate::nemochonk::Session),
+    Vulkan(crate::nemochonk_vk::VulkanSession, NanoVulkanLease),
+}
+
+// An unload can cancel a turn without immediately joining its worker. Do not
+// allocate a second Nano Vulkan arena before the old worker drops the first.
+static NANO_VULKAN_LOADED: AtomicBool = AtomicBool::new(false);
+struct NanoVulkanLease;
+impl NanoVulkanLease {
+    fn take() -> Result<Self, String> {
+        NANO_VULKAN_LOADED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self).map_err(|_| "Previous NemoChonk Vulkan session is still releasing resources; try loading again".into())
+    }
+}
+impl Drop for NanoVulkanLease {
+    fn drop(&mut self) { NANO_VULKAN_LOADED.store(false, Ordering::Release); }
+}
+
+fn nano_vulkan_config() -> Result<Option<(usize, u64)>, String> {
+    let Some(budget) = std::env::var_os("LMX_NANO_VULKAN_BYTES") else { return Ok(None) };
+    if std::env::var_os("LMX_CPU").is_some() {
+        return Err("Unset LMX_CPU to use LMX_NANO_VULKAN_BYTES".into());
+    }
+    let budget: u64 = budget.to_str().and_then(|s| s.parse().ok()).filter(|&n| n > 0)
+        .ok_or("LMX_NANO_VULKAN_BYTES must be a positive integer in bytes")?;
+    let index = match std::env::var_os("LMX_NANO_VULKAN_DEVICE") {
+        None => 0,
+        Some(value) => value.to_str().and_then(|s| s.parse().ok()).ok_or("Invalid LMX_NANO_VULKAN_DEVICE index")?,
+    };
+    Ok(Some((index, budget)))
+}
+
+impl NanoSession {
+    fn n_vocab(&self) -> usize {
+        match self { Self::Cpu(s) => s.n_vocab(), Self::Vulkan(s, _) => s.n_vocab() }
+    }
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        match self { Self::Cpu(s) => s.step(token), Self::Vulkan(s, _) => s.step(token) }
+    }
+    fn reset(&mut self, path: &Path, context: usize) -> Result<(), String> {
+        match self {
+            Self::Cpu(s) => {
+                if s.reset().is_err() { *s = crate::nemochonk::Session::open(path, context)?; }
+                Ok(())
+            }
+            Self::Vulkan(s, _) => s.reset(),
+        }
+    }
+    fn counts(&self) -> [u64; 3] {
+        match self { Self::Cpu(_) => [0; 3], Self::Vulkan(s, _) => s.backend().generation_counts() }
+    }
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -73,6 +123,17 @@ impl Engine {
 
     pub fn is_nano(&self) -> bool {
         matches!(self.family, EngineFamily::Nano(_))
+    }
+
+    pub fn nano_backend(&self) -> Option<&str> {
+        match &self.family {
+            EngineFamily::Nano(n) => Some(if n.device.is_some() { "vulkan_hybrid" } else { "cpu" }),
+            _ => None,
+        }
+    }
+
+    pub fn nano_device(&self) -> Option<&str> {
+        match &self.family { EngineFamily::Nano(n) => n.device.as_deref(), _ => None }
     }
 }
 
@@ -475,12 +536,20 @@ fn open_nano(path: &Path, header: &gguf::Gguf, context: usize) -> Result<Engine,
         }
     }
     stops.extend(["[EOT]", "[END_OF_TURN]", "<|eot_id|>"].iter().filter_map(|s| tok.special(s)));
-    let session = crate::nemochonk::Session::open(path, context)?;
+    let (session, device) = match nano_vulkan_config()? {
+        Some((index, budget)) => {
+            let lease = NanoVulkanLease::take()?;
+            let session = crate::nemochonk_vk::open(path, context, index, budget, &[])?;
+            let device = session.backend().device_label().to_owned();
+            (NanoSession::Vulkan(session, lease), Some(device))
+        }
+        None => (NanoSession::Cpu(crate::nemochonk::Session::open(path, context)?), None),
+    };
     if session.n_vocab() != tok.vocab_size() {
         return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
     }
     let family = EngineFamily::Nano(NanoEngine {
-        path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(NanoSequence { session, fresh: true }), stops, think_start, think_end,
+        path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(session), device, stops, think_start, think_end,
     });
     Ok(Engine { family, tok, turbo: false })
 }
@@ -854,7 +923,7 @@ enum NanoEvent<'a> {
     Token { text: &'a str, think: bool, think_done: bool },
 }
 
-fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<Turn, String> {
+fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
     let EngineFamily::Nano(nano) = &engine.family else { return Err("NemoChonk engine expected".into()) };
     if params.effort == Effort::Off {
         return Err("NemoChonk requires Low, High or Max reasoning; Off is unsupported".into());
@@ -866,29 +935,23 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
     }
     let room = nano.context - ids.len();
     let max_tokens = params.max_tokens.min(room);
-    let mut sequence = nano.sequence.lock().unwrap_or_else(|e| e.into_inner());
+    let mut session = nano.sequence.lock().map_err(|_| "NemoChonk session lock is poisoned; unload and reload the model")?;
+    let before = session.counts();
+    let delta = |after: [u64; 3]| std::array::from_fn(|i| after[i] - before[i]);
     let start = Instant::now();
     emit(NanoEvent::Start(ids.len()));
     let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
     if turn.cancelled || max_tokens == 0 {
         turn.full = !turn.cancelled && room == 0 && params.max_tokens > 0;
-        return Ok(turn);
+        return Ok((turn, [0; 3]));
     }
-    // Retain the mapped weights while loaded. Since Session has no reset API,
-    // replace every consumed sequence before starting the next turn.
-    if !sequence.fresh {
-        sequence.session = crate::nemochonk::Session::open(&nano.path, nano.context)?;
-    }
-    sequence.fresh = false;
-    let session = &mut sequence.session;
-    if session.n_vocab() != tok.vocab_size() {
-        return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
-    }
+    // Re-prefill the typed conversation, retaining weights and hot GPU planes.
+    session.reset(&nano.path, nano.context)?;
     let mut logits = Vec::new();
     for t in ids {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
-            return Ok(turn);
+            return Ok((turn, delta(session.counts())));
         }
         logits = session.step(t)?;
     }
@@ -937,7 +1000,7 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
     turn.cancelled |= cancel.load(Ordering::Relaxed);
     turn.full = !turn.cancelled && turn.n == room && room < params.max_tokens;
     turn.secs = first.elapsed().as_secs_f64();
-    Ok(turn)
+    Ok((turn, delta(session.counts())))
 }
 
 pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_tokens: usize, effort: &str) -> Result<(), String> {
@@ -950,8 +1013,9 @@ pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_to
     let context = std::env::var("LMX_CTX").ok().map(|s| s.parse::<usize>()).transpose().map_err(|_| "invalid LMX_CTX")?.unwrap_or(limit.min(32768));
     let engine = open_nano(path, header, context)?;
     let params = GenParams::for_effort(effort, max_tokens);
-    let turn = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
-        NanoEvent::Start(n) => eprintln!("NemoChonk CPU prompt: {n} tokens"),
+    let backend = engine.nano_device().unwrap_or("CPU");
+    let (turn, [gpu_calls, gpu_dispatches, cpu_calls]) = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
+        NanoEvent::Start(n) => eprintln!("NemoChonk {backend} prompt: {n} tokens"),
         NanoEvent::Token { text, think, .. } => {
             if think {
                 eprint!("{text}");
@@ -961,7 +1025,10 @@ pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_to
             }
         }
     })?;
-    eprintln!("\ngenerated {} tokens in {:.1}s (CPU)", turn.n, turn.secs);
+    if engine.nano_device().is_some() {
+        eprintln!("\nNemoChonk Vulkan: {gpu_dispatches} dispatches, {gpu_calls} GPU matvecs, {cpu_calls} CPU matvecs");
+    }
+    eprintln!("\ngenerated {} tokens in {:.1}s ({backend})", turn.n, turn.secs);
     Ok(())
 }
 
@@ -1002,7 +1069,12 @@ pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, par
             NanoEvent::Token { text, think, think_done } => ipc::send(&Json::obj().set("type", "tokens").set("id", &id).set("text", text).set("count", 1).set("think", think).set("think_done", think_done)),
         });
         match result {
-            Ok(t) => ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms))),
+            Ok((t, [gpu_calls, gpu_dispatches, cpu_calls])) => {
+                let stats = done_json(&t, t.n, t.secs, t.ttft_ms)
+                    .set("backend", engine.nano_backend()).set("device", engine.nano_device())
+                    .set("gpu_matvec_calls", gpu_calls).set("gpu_dispatches", gpu_dispatches).set("cpu_matvec_calls", cpu_calls);
+                ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", stats));
+            }
             Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
         }
         return;

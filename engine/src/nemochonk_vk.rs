@@ -393,6 +393,14 @@ impl VulkanBackend {
         Ok(Self::new(device, plan))
     }
 
+    pub(crate) fn device_label(&self) -> &str {
+        &self.device.gpu.name
+    }
+
+    pub(crate) fn generation_counts(&self) -> [u64; 3] {
+        [self.device_calls, self.device.dispatches, self.cpu_calls]
+    }
+
     pub fn report(&self) -> Json {
         let mut gpu_expert_calls = 0;
         let mut cpu_expert_calls = 0;

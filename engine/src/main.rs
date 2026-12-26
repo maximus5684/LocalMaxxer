@@ -138,6 +138,8 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("context", s.model.as_ref().map(|m| m.context))
         .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
         .set("turbo", s.model.as_ref().map(|m| m.engine.turbo))
+        .set("backend", s.model.as_ref().and_then(|m| m.engine.nano_backend()))
+        .set("device", s.model.as_ref().and_then(|m| m.engine.nano_device()))
         .set("idle_unload_secs", s.idle_unload_secs)
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
         .set("image_busy", image::BUSY.load(Ordering::SeqCst))

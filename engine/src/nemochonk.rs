@@ -111,6 +111,22 @@ impl<B: MatVec> Session<B> {
         self.topology.vocabulary_size
     }
 
+    /// Begin a different sequence without remapping weights or releasing the
+    /// backend's resident planes. A backend/layer failure still requires reload.
+    pub fn reset(&mut self) -> Result<(), String> {
+        if self.poisoned {
+            return Err("NemoChonk session is poisoned; unload and reload the model".into());
+        }
+        for mixer in &mut self.mixers {
+            match mixer {
+                Mixer::Gdp(state) => state.reset(),
+                Mixer::Sdsa(cache) => cache.reset(),
+            }
+        }
+        self.position = 0;
+        Ok(())
+    }
+
     fn validate_token(&self, token: u32) -> Result<(), String> {
         if token as usize >= self.n_vocab() {
             return Err(format!(
@@ -474,6 +490,21 @@ mod tests {
     const IDS: [u32; 19] = [
         1, 259, 102, 35, 103, 104, 105, 35, 106, 107, 108, 175, 91, 137, 76, 232, 1, 106, 154,
     ];
+
+    #[test]
+    #[ignore = "requires LMX_NEMOCHONK_REFERENCE_GGUF"]
+    fn reset_discards_recurrence_and_attention_without_reloading_weights() {
+        let file = reference_model();
+        let mut reused = Session::open(&file, 2).unwrap();
+        let mut fresh = Session::open(&file, 2).unwrap();
+        reused.step(IDS[0]).unwrap();
+        reused.step(IDS[1]).unwrap();
+        assert!(reused.step(IDS[2]).is_err());
+        reused.reset().unwrap();
+        for token in &IDS[2..4] {
+            assert_eq!(reused.step(*token).unwrap(), fresh.step(*token).unwrap());
+        }
+    }
 
     fn reference_model() -> PathBuf {
         std::env::var_os("LMX_NEMOCHONK_REFERENCE_GGUF")

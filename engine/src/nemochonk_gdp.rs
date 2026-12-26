@@ -145,6 +145,11 @@ impl GdpState {
         })
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.recurrent.fill(0.0);
+    }
+
     /// Advance one token, overwriting `out` (`heads * value_width` contiguous
     /// head-major values ready for `wo`). Every input slice must have its exact
     /// documented length and finite elements. Buffer and parameter errors are

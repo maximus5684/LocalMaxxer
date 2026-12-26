@@ -525,6 +525,26 @@ curl -fsSL https://raw.githubusercontent.com/LocalMaxxer/LocalMaxxer/main/instal
 
 Paste it into PowerShell or a terminal. LocalMaxxer opens, scans your PC, and hands you the right model to download.
 
+### Mistral 5 Nano preview: opt-in Vulkan text chat
+
+On this feature branch, Nano defaults to CPU. To opt in to the hybrid Vulkan
+backend, set `LMX_NANO_VULKAN_BYTES` to an explicit byte budget and leave
+`LMX_CPU` unset. `LMX_NANO_VULKAN_DEVICE` optionally selects a Vulkan device
+index (default `0`). For example, with the official Nano Q2_K GGUF and enough
+free memory for an 8 GiB Vulkan allocation:
+
+```bash
+LMX_NANO_VULKAN_BYTES=8589934592 ./engine/target/release/lmx-engine generate \
+  /path/to/NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf 'What is 2 + 2?' 64 low
+```
+
+Set the same environment before starting the desktop app from source to opt in
+for its engine process. An unavailable device or insufficient budget produces a
+load error rather than silently choosing the CPU backend. Matrix operations can
+run on Vulkan while recurrence, attention, and routing run on CPU. The engine
+reports device dispatches and CPU matrix fallbacks per turn. Nano here is text
+chat only; tools, vision, and speculative decoding are not enabled.
+
 ## Build From Source
 
 ### <img src="assets/icons/windows.svg" height="20" alt=""> Build On Windows
