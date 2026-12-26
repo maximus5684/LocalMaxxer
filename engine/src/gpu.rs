@@ -48,6 +48,7 @@ pub struct Gpu {
     stage_used: u64,
     pub t_submit: f64,
     pub t_fence: f64,
+    pub submissions: u64,
     sync_all: bool,
     pub coherent_amd: bool,
     pub dot8: bool,
@@ -67,6 +68,7 @@ struct Prof {
     period_ns: f64,
     names: Vec<&'static str>,
     totals: HashMap<&'static str, (f64, u64)>,
+    whole_submission: bool,
 }
 
 #[derive(Default)]
@@ -224,7 +226,7 @@ impl Gpu {
             pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(),
             vram_used: 0, memory_limit, allocated_bytes: 0, staging_capacity,
             recording: false, pending: false, stage_used: 0,
-            t_submit: 0.0, t_fence: 0.0,
+            t_submit: 0.0, t_fence: 0.0, submissions: 0,
             sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8,
             prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0,
             tag: None, _vkc: vkc,
@@ -238,6 +240,15 @@ impl Gpu {
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         g.layout = unsafe { g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
         g.staging = Some(g.alloc_raw(staging_capacity, Mem::Upload)?);
+        // Private Nano probe: two timestamps per command buffer, no shader changes.
+        if matvec_only && option_env!("LMX_NANO_DEVICE_PROFILE").is_some() {
+            if fams[qfam as usize].timestamp_valid_bits == 0 {
+                return Err("Nano profiling needs Vulkan queue timestamps".into());
+            }
+            let cap = 2;
+            let pool = unsafe { g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(cap), None) }.map_err(|e| e.to_string())?;
+            g.prof = Some(Prof { pool, cap, period_ns: props.limits.timestamp_period as f64, names: Vec::new(), totals: HashMap::new(), whole_submission: true });
+        }
         if matvec_only {
             for (name, spv) in [("mv_f32", MV_F32), ("mv_bf16", MV_BF16), ("mv_q8", MV_Q8), ("mv_q2k_nano", MV_Q2K_NANO), ("mv_mxfp4_nano", MV_MXFP4_NANO)] {
                 g.add_pipeline(name, spv)?;
@@ -248,7 +259,7 @@ impl Gpu {
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
             let cap = 65536u32;
             let pool = unsafe { g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(cap), None) }.map_err(|e| e.to_string())?;
-            g.prof = Some(Prof { pool, cap, period_ns: props.limits.timestamp_period as f64, names: Vec::new(), totals: HashMap::new() });
+            g.prof = Some(Prof { pool, cap, period_ns: props.limits.timestamp_period as f64, names: Vec::new(), totals: HashMap::new(), whole_submission: false });
         }
         for (n, spv) in [
             ("mv_q8", MV_Q8),
@@ -680,6 +691,11 @@ impl Gpu {
         Some(s)
     }
 
+    pub fn nano_queue_counters(&self) -> [f64; 5] {
+        let (device_ms, samples) = self.prof.as_ref().and_then(|p| p.totals.get("nano_submission").copied()).unwrap_or_default();
+        [self.t_submit, self.t_fence, device_ms / 1000., self.submissions as f64, samples as f64]
+    }
+
     pub fn tag_shape(&mut self, pipe: &str, rows: usize, cols: usize) {
         static NAMES: std::sync::Mutex<Vec<(String, &'static str)>> = std::sync::Mutex::new(Vec::new());
         if self.prof.is_none() {
@@ -713,7 +729,7 @@ impl Gpu {
             self.dev.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push.bytes());
             self.dev.cmd_dispatch(self.cmd, gx, gy, 1);
         }
-        if self.prof.is_some() {
+        if self.prof.as_ref().is_some_and(|p| !p.whole_submission) {
             let name = self.tag.take().unwrap_or_else(|| self.pipes.get_key_value(pipe).map(|(k, _)| *k).unwrap_or("?"));
             self.stamp(name);
         }
@@ -786,6 +802,9 @@ impl Gpu {
         if !self.recording {
             return Ok(());
         }
+        if self.prof.as_ref().is_some_and(|p| p.whole_submission) {
+            self.stamp("nano_submission");
+        }
         let t0 = std::time::Instant::now();
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
@@ -794,6 +813,7 @@ impl Gpu {
             self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
         }
         self.t_submit += t0.elapsed().as_secs_f64();
+        self.submissions += 1;
         self.recording = false;
         self.pending = true;
         Ok(())

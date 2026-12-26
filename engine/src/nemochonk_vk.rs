@@ -9,6 +9,7 @@ use crate::nemochonk_weights::{MatVec, Tensor, WeightStore};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
 const ARENA_ALIGN: u64 = 256;
 // Vulkan guarantees at least this many workgroups along x. The baseline
@@ -175,6 +176,7 @@ impl Plan {
 pub(crate) trait ProjectionDevice {
     type Weight;
 
+    fn queue_counters(&self) -> [f64; 5] { [0.; 5] }
     fn upload(&mut self, tensor: &Tensor<'_>, plane: usize) -> Result<Self::Weight, String>;
     fn multiply(
         &mut self,
@@ -206,6 +208,37 @@ pub(crate) struct Hybrid<D: ProjectionDevice> {
     device_calls: u64,
     cpu_calls: u64,
     resident_bytes: u64,
+    profile: Profile,
+}
+
+const PHASE_CLASSES: [&str; 5] = ["gpu_moe", "gpu_other", "cpu_moe", "cpu_other", "weight_upload"];
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Profile {
+    // Per class: wall, submit, fence wait, device interval, submits, samples, operations.
+    classes: [[f64; 7]; 5],
+}
+
+impl Profile {
+    fn add(&mut self, class: usize, start: Instant, before: [f64; 5], after: [f64; 5]) {
+        let row = &mut self.classes[class];
+        row[0] += start.elapsed().as_secs_f64();
+        for i in 0..before.len() { row[i + 1] += after[i] - before[i]; }
+        row[6] += 1.;
+    }
+
+    pub(crate) fn interval(self, before: Self) -> Json {
+        let fields = ["wall_s", "submit_s", "fence_s", "device_s", "submissions", "device_samples", "operations"];
+        let mut report = Json::obj();
+        for (i, class) in PHASE_CLASSES.iter().enumerate() {
+            let mut row = Json::obj();
+            for (j, field) in fields.iter().enumerate() {
+                row = row.set(field, self.classes[i][j] - before.classes[i][j]);
+            }
+            report = report.set(class, row);
+        }
+        report
+    }
 }
 
 impl<D: ProjectionDevice> Hybrid<D> {
@@ -217,8 +250,11 @@ impl<D: ProjectionDevice> Hybrid<D> {
             device_calls: 0,
             cpu_calls: 0,
             resident_bytes: 0,
+            profile: Profile::default(),
         }
     }
+
+    pub(crate) fn phase_profile(&self) -> Profile { self.profile }
 }
 
 impl<D: ProjectionDevice> MatVec for Hybrid<D> {
@@ -245,7 +281,10 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
                             "NemoChonk Vulkan placement exceeded fixed arena capacity".into()
                         );
                     }
+                    let start = Instant::now();
+                    let before = self.device.queue_counters();
                     let weight = self.device.upload(tensor, plane)?;
+                    self.profile.add(4, start, before, self.device.queue_counters());
                     self.resident_bytes += bytes;
                     Placement::Device { weight, bytes }
                 }
@@ -255,9 +294,12 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
         }
         match &entry.placement {
             Placement::Device { weight, .. } => {
+                let start = Instant::now();
+                let before = self.device.queue_counters();
                 self.device
                     .multiply(weight, tensor, plane, input, out)
                     .map_err(|e| format!("{} plane {plane}: {e}", tensor.name()))?;
+                self.profile.add(usize::from(!routed(tensor.name())), start, before, self.device.queue_counters());
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(format!(
                         "{} plane {plane}: non-finite Vulkan matvec output",
@@ -268,7 +310,9 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
                 entry.device_calls += 1;
             }
             Placement::Pending | Placement::Cpu { .. } => {
+                let start = Instant::now();
                 tensor.mul(plane, input, out)?;
+                self.profile.add(2 + usize::from(!routed(tensor.name())), start, [0.; 5], [0.; 5]);
                 self.cpu_calls += 1;
                 entry.cpu_calls += 1;
             }
@@ -297,6 +341,8 @@ unsafe impl Send for VulkanDevice {}
 
 impl ProjectionDevice for VulkanDevice {
     type Weight = GpuWeight;
+
+    fn queue_counters(&self) -> [f64; 5] { self.gpu.nano_queue_counters() }
 
     fn upload(&mut self, tensor: &Tensor<'_>, plane: usize) -> Result<GpuWeight, String> {
         gpu::upload_weight(
@@ -824,6 +870,11 @@ mod tests {
         assert_eq!(actual, expected);
         let backend = session.backend();
         assert!(backend.device_calls > 0 && backend.cpu_calls > 0);
+        let probe = backend.phase_profile().interval(Profile::default());
+        let ops = |name: &str| probe.get(name).unwrap().num_of("operations").unwrap() as u64;
+        assert_eq!(ops("gpu_moe") + ops("gpu_other"), backend.device_calls);
+        assert_eq!(ops("cpu_moe") + ops("cpu_other"), backend.cpu_calls);
+        assert_eq!(ops("weight_upload"), backend.device.uploads.len() as u64);
         assert!(
             backend.resident_bytes <= backend.plan.arena_bytes && backend.plan.arena_bytes <= cap
         );

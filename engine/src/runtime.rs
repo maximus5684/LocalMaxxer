@@ -108,6 +108,9 @@ impl NanoSession {
     fn counts(&self) -> [u64; 3] {
         match self { Self::Cpu(_) => [0; 3], Self::Vulkan(s, _) => s.backend().generation_counts() }
     }
+    fn phase_profile(&self) -> Option<crate::nemochonk_vk::Profile> {
+        match self { Self::Cpu(_) => None, Self::Vulkan(s, _) => Some(s.backend().phase_profile()) }
+    }
 }
 
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
@@ -967,6 +970,7 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
     let room = nano.context - ids.len();
     let max_tokens = params.max_tokens.min(room);
     let before = session.counts();
+    let profile_before = session.phase_profile();
     let delta = |after: [u64; 3]| std::array::from_fn(|i| after[i] - before[i]);
     let start = Instant::now();
     let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
@@ -992,11 +996,13 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
         prefix.step(session, t)?;
     }
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let profile_after_prefill = session.phase_profile();
     let first = Instant::now();
     let mut rng = start.elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
     let mut decoder = StreamDecoder::default();
     let mut thinking = false;
     let mut think_n = 0;
+    let mut decode_steps = 0u64;
     while turn.n < max_tokens {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
@@ -1033,12 +1039,19 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
             // Stop tokens and the last emitted token at the generation limit
             // are not consumed by the session. Record only successful steps.
             prefix.step(session, t)?;
+            decode_steps += 1;
         }
     }
     turn.cancelled |= cancel.load(Ordering::Relaxed);
     turn.full = !turn.cancelled && turn.n == room && room < params.max_tokens;
     turn.secs = first.elapsed().as_secs_f64();
     let counts = delta(session.counts());
+    if let (Some(before), Some(prefill), Some(end)) = (profile_before, profile_after_prefill, session.phase_profile()) {
+        eprintln!("NANO_PHASE_PROFILE {}", Json::obj()
+            .set("prefill_steps", ids.len() - turn.reused).set("decode_steps", decode_steps)
+            .set("prefill_s", turn.ttft_ms / 1000.).set("decode_s", turn.secs)
+            .set("prefill", prefill.interval(before)).set("decode", end.interval(prefill)));
+    }
     if !turn.cancelled {
         sequence.committed = Some(prefix);
     }
