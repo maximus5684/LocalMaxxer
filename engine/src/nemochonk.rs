@@ -142,6 +142,12 @@ impl<B: MatVec> Session<B> {
     /// usable. Once layer execution begins, only a complete success permits
     /// the caller to advance again.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.step_with_logits(token, true)?.ok_or_else(|| "NemoChonk logits were not requested".into())
+    }
+
+    /// Consume one token, optionally skipping the output projection. This is
+    /// used while pre-filling tokens whose logits cannot be sampled.
+    pub fn step_with_logits(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         if self.poisoned {
             return Err("NemoChonk session is poisoned; open a new session".into());
         }
@@ -157,21 +163,21 @@ impl<B: MatVec> Session<B> {
         let mut residual = WideResidual::from_embedding(&embedding)?;
 
         let logits = self
-            .forward(&mut residual)
+            .forward(&mut residual, want_logits)
             .map_err(|e| format!("NemoChonk position {}: {e}", self.position))?;
         self.position += 1;
         self.poisoned = false;
         Ok(logits)
     }
 
-    fn forward(&mut self, residual: &mut WideResidual) -> Result<Vec<f32>, String> {
+    fn forward(&mut self, residual: &mut WideResidual, want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let t = &self.topology;
         let e = t.embedding_width;
         let eps = t.rms_epsilon;
         let mut input = zeros(e)?;
         let mut shortcut = zeros(e)?;
         let mut update = zeros(e)?;
-        let mut logits = zeros(t.vocabulary_size)?;
+        let mut logits = if want_logits { Some(zeros(t.vocabulary_size)?) } else { None };
         self.poisoned = true;
         for (layer, mixer) in t.layers.iter().zip(&mut self.mixers) {
             let block = BlockWeights {
@@ -263,6 +269,9 @@ impl<B: MatVec> Session<B> {
         }
 
         // The head has its own stream read and RMS weights.
+        if !want_logits {
+            return Ok(None);
+        }
         let read = stream_vector(&self.weights.tensor("hc_head_read.weight")?)?;
         let norm = vector(&self.weights.tensor("output_norm.weight")?, e)?;
         residual.read_norm(&read, &norm, eps, &mut input)?;
@@ -271,9 +280,9 @@ impl<B: MatVec> Session<B> {
             &self.weights.tensor("output.weight")?,
             0,
             &input,
-            &mut logits,
+            logits.as_mut().expect("requested logits"),
         )?;
-        finite("output logits", &logits)?;
+        finite("output logits", logits.as_ref().expect("requested logits"))?;
         Ok(logits)
     }
 }
@@ -568,6 +577,26 @@ mod tests {
         assert_eq!(stable_rows, 19);
         assert_eq!(mismatches, 0);
         assert!(max_abs <= 1e-4, "max absolute error {max_abs}");
+    }
+
+    #[test]
+    #[ignore = "requires LMX_NEMOCHONK_REFERENCE_GGUF synthetic fixture"]
+    fn skipped_prefill_heads_preserve_final_logits_and_position() {
+        let path = reference_model();
+        let mut all_heads = Session::open(&path, IDS.len()).unwrap();
+        let mut last_head = Session::open(&path, IDS.len()).unwrap();
+        let mut expected = None;
+        let mut actual = None;
+        for (i, &token) in IDS.iter().enumerate() {
+            expected = all_heads.step_with_logits(token, true).unwrap();
+            actual = last_head.step_with_logits(token, i + 1 == IDS.len()).unwrap();
+            if i + 1 != IDS.len() {
+                assert!(actual.is_none(), "prefill position {i} produced logits");
+            }
+        }
+        assert_eq!(last_head.position, IDS.len());
+        assert_eq!(last_head.position, all_heads.position);
+        assert_eq!(actual.unwrap(), expected.unwrap());
     }
 
     struct CorruptFixture(PathBuf);

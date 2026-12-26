@@ -74,8 +74,8 @@ impl NanoSession {
     fn n_vocab(&self) -> usize {
         match self { Self::Cpu(s) => s.n_vocab(), Self::Vulkan(s, _) => s.n_vocab() }
     }
-    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
-        match self { Self::Cpu(s) => s.step(token), Self::Vulkan(s, _) => s.step(token) }
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        match self { Self::Cpu(s) => s.step_with_logits(token, want_logits), Self::Vulkan(s, _) => s.step_with_logits(token, want_logits) }
     }
     fn reset(&mut self, path: &Path, context: usize) -> Result<(), String> {
         match self {
@@ -951,14 +951,16 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
     }
     // Re-prefill the typed conversation, retaining weights and hot GPU planes.
     session.reset(&nano.path, nano.context)?;
-    let mut logits = Vec::new();
-    for t in ids {
+    let mut logits = None;
+    let prompt_len = ids.len();
+    for (i, t) in ids.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
             return Ok((turn, delta(session.counts())));
         }
-        logits = session.step(t)?;
+        logits = session.step(t, i + 1 == prompt_len)?;
     }
+    let mut logits = logits.ok_or("NemoChonk final prompt step did not return logits")?;
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let first = Instant::now();
     let mut rng = start.elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15 ^ (std::process::id() as u64) << 32;
@@ -998,7 +1000,7 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
             emit(NanoEvent::Token { text: &piece, think: thinking, think_done: false });
         }
         if turn.n < max_tokens && !cancel.load(Ordering::Relaxed) {
-            logits = session.step(t)?;
+            logits = session.step(t, true)?.ok_or("NemoChonk generation step did not return logits")?;
         }
     }
     turn.cancelled |= cancel.load(Ordering::Relaxed);
