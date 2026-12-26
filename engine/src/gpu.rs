@@ -106,6 +106,33 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
     pick(avoid).or_else(|| pick(vk::MemoryPropertyFlags::empty()))
 }
 
+fn staging_readback_offset(used: u64, capacity: u64, bytes: u64) -> u64 {
+    if bytes <= capacity - used {
+        used
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staging_readback_offset;
+
+    #[test]
+    fn matvec_readback_reuses_staging_only_when_needed() {
+        let capacity = 1 << 20;
+        let used = 4096 * 4;
+        // A typical wide vocabulary and an exact fit leave the activation
+        // slice intact. Larger results reuse it behind the transfer barrier.
+        assert_eq!(staging_readback_offset(used, capacity, 131_072 * 4), used);
+        assert_eq!(staging_readback_offset(used, capacity, capacity - used), used);
+        assert_eq!(staging_readback_offset(used, capacity, capacity - used + 4), 0);
+        assert_eq!(staging_readback_offset(used, capacity, capacity), 0);
+        // The first successful wait releases all staged ranges for the next chunk.
+        assert_eq!(staging_readback_offset(0, capacity, capacity), 0);
+    }
+}
+
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
         Self::new_inner(index, None)
@@ -553,8 +580,9 @@ impl Gpu {
         Ok(out)
     }
 
+    // Finish a matvec in the same command buffer as its staged activation.
+    // For oversized results, subsequent chunks reuse staging after each wait.
     pub fn download_f32_into(&mut self, src: vk::Buffer, src_off: u64, out: &mut [f32]) -> Result<(), String> {
-        self.flush_stage()?;
         let (sbuf, sptr) = {
             let s = self.staging.as_ref().unwrap();
             (s.buf, s.ptr)
@@ -563,10 +591,18 @@ impl Gpu {
         for (i, chunk) in out.chunks_mut(chunk_floats).enumerate() {
             let bytes = (chunk.len() * 4) as u64;
             let offset = src_off + (i * chunk_floats * 4) as u64;
+            let stage_off = staging_readback_offset(self.stage_used, self.staging_capacity, bytes);
             self.begin_checked()?;
-            self.barrier();
             unsafe {
-                self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: offset, dst_offset: 0, size: bytes }]);
+                // Make shader output visible to the transfer. If the result
+                // needs the upload's staging range, also order its transfer
+                // write after all earlier staging reads (a WAR dependency).
+                let mb = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+                self.dev.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: offset, dst_offset: stage_off, size: bytes }]);
                 let mb = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -574,7 +610,8 @@ impl Gpu {
                     vk::DependencyFlags::empty(), &mb, &[], &[]);
             }
             self.submit_wait()?;
-            unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, chunk.as_mut_ptr(), chunk.len()) };
+            self.stage_used = 0;
+            unsafe { std::ptr::copy_nonoverlapping(sptr.add(stage_off as usize) as *const f32, chunk.as_mut_ptr(), chunk.len()) };
         }
         Ok(())
     }
@@ -702,6 +739,7 @@ impl Gpu {
         if self.stage_used == 0 {
             self.wait()?;
         }
+        self.begin_checked()?;
         let (sbuf, sptr) = {
             let s = self.staging.as_ref().unwrap();
             (s.buf, s.ptr)
@@ -711,7 +749,6 @@ impl Gpu {
             unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), sptr.add(at), p.len()) };
             at += p.len();
         }
-        self.begin();
         unsafe {
             self.dev.cmd_copy_buffer(self.cmd, sbuf, dst, &[vk::BufferCopy { src_offset: self.stage_used, dst_offset: dst_off, size: total as u64 }]);
         }

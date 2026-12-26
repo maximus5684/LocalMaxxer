@@ -326,7 +326,7 @@ impl ProjectionDevice for VulkanDevice {
         let bytes = unsafe {
             std::slice::from_raw_parts(input.as_ptr().cast::<u8>(), std::mem::size_of_val(input))
         };
-        self.gpu.upload(self.input_buffer, 0, bytes)?;
+        self.gpu.stage(self.input_buffer, 0, &[bytes])?;
         self.gpu.begin_checked()?;
         // Detect unwritten output rows even on the first dispatch, and never
         // count them as successful GPU work. The copy and fill precede mv.
