@@ -30,7 +30,7 @@ struct LegacyEngine {
 struct NanoEngine {
     path: PathBuf,
     context: usize,
-    sequence: std::sync::Mutex<NanoSession>,
+    sequence: std::sync::Mutex<NanoSequence>,
     device: Option<String>,
     stops: Vec<u32>,
     think_start: u32,
@@ -40,6 +40,25 @@ struct NanoEngine {
 enum NanoSession {
     Cpu(crate::nemochonk::Session),
     Vulkan(crate::nemochonk_vk::VulkanSession, NanoVulkanLease),
+}
+
+struct NanoSequence {
+    session: NanoSession,
+    committed: Option<NanoPrefix>,
+}
+
+#[derive(Default)]
+struct NanoPrefix {
+    ids: Vec<u32>,
+    logits: Vec<f32>,
+}
+
+impl NanoPrefix {
+    fn step(&mut self, session: &mut NanoSession, token: u32) -> Result<(), String> {
+        self.logits = session.step(token)?;
+        self.ids.push(token);
+        Ok(())
+    }
 }
 
 // An unload can cancel a turn without immediately joining its worker. Do not
@@ -553,7 +572,7 @@ fn open_nano(path: &Path, header: &gguf::Gguf, context: usize) -> Result<Engine,
         return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
     }
     let family = EngineFamily::Nano(NanoEngine {
-        path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(session), device, stops, think_start, think_end,
+        path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(NanoSequence { session, committed: None }), device, stops, think_start, think_end,
     });
     Ok(Engine { family, tok, turbo: false })
 }
@@ -923,41 +942,54 @@ fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
 }
 
 enum NanoEvent<'a> {
-    Start(usize),
+    Start { prompt: usize, reused: usize },
     Token { text: &'a str, think: bool, think_done: bool },
 }
 
-fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
+fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
     let EngineFamily::Nano(nano) = &engine.family else { return Err("NemoChonk engine expected".into()) };
     if params.effort == Effort::Off {
         return Err("NemoChonk requires Low, High or Max reasoning; Off is unsupported".into());
     }
-    let tok = &engine.tok;
-    let ids = tokenizer::chat_prompt(tok, messages, params.effort)?;
+    let ids = tokenizer::chat_prompt(&engine.tok, messages, params.effort)?;
+    nano_turn_ids(nano, &engine.tok, &ids, params, cancel, emit)
+}
+
+fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
+    let mut sequence = nano.sequence.lock().map_err(|_| "NemoChonk session lock is poisoned; unload and reload the model")?;
+    // Only publish a prefix again after an uninterrupted, successful turn.
+    // A failed step may have modified some layers without advancing position.
+    let committed = sequence.committed.take();
+    let session = &mut sequence.session;
     if ids.is_empty() || ids.len() > nano.context {
         return Err(format!("NemoChonk prompt has {} tokens, context capacity is {}", ids.len(), nano.context));
     }
     let room = nano.context - ids.len();
     let max_tokens = params.max_tokens.min(room);
-    let mut session = nano.sequence.lock().map_err(|_| "NemoChonk session lock is poisoned; unload and reload the model")?;
     let before = session.counts();
     let delta = |after: [u64; 3]| std::array::from_fn(|i| after[i] - before[i]);
     let start = Instant::now();
-    emit(NanoEvent::Start(ids.len()));
     let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
     if turn.cancelled || max_tokens == 0 {
+        emit(NanoEvent::Start { prompt: ids.len(), reused: 0 });
+        turn.cancelled |= cancel.load(Ordering::Relaxed);
         turn.full = !turn.cancelled && room == 0 && params.max_tokens > 0;
         return Ok((turn, [0; 3]));
     }
-    // Re-prefill the typed conversation, retaining weights and hot GPU planes.
-    session.reset(&nano.path, nano.context)?;
-    let mut logits = Vec::new();
-    for t in ids {
+    // The live recurrent state cannot be rewound. Compare the complete
+    // consumed prefix against the re-tokenized prompt, including delimiters.
+    let mut prefix = committed.filter(|p| ids.starts_with(&p.ids)).unwrap_or_default();
+    turn.reused = prefix.ids.len();
+    emit(NanoEvent::Start { prompt: ids.len(), reused: turn.reused });
+    if turn.reused == 0 {
+        session.reset(&nano.path, nano.context)?;
+    }
+    for &t in &ids[turn.reused..] {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
             return Ok((turn, delta(session.counts())));
         }
-        logits = session.step(t)?;
+        prefix.step(session, t)?;
     }
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let first = Instant::now();
@@ -973,7 +1005,7 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
         let t = if thinking && params.think_limit > 0 && think_n >= params.think_limit {
             nano.think_end
         } else {
-            model::sample(&logits, params.temp, params.top_k, params.top_p, &mut rng)
+            model::sample(&prefix.logits, params.temp, params.top_k, params.top_p, &mut rng)
         };
         if nano.stops.contains(&t) {
             break;
@@ -998,13 +1030,126 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
             emit(NanoEvent::Token { text: &piece, think: thinking, think_done: false });
         }
         if turn.n < max_tokens && !cancel.load(Ordering::Relaxed) {
-            logits = session.step(t)?;
+            // Stop tokens and the last emitted token at the generation limit
+            // are not consumed by the session. Record only successful steps.
+            prefix.step(session, t)?;
         }
     }
     turn.cancelled |= cancel.load(Ordering::Relaxed);
     turn.full = !turn.cancelled && turn.n == room && room < params.max_tokens;
     turn.secs = first.elapsed().as_secs_f64();
-    Ok((turn, delta(session.counts())))
+    let counts = delta(session.counts());
+    if !turn.cancelled {
+        sequence.committed = Some(prefix);
+    }
+    Ok((turn, counts))
+}
+
+#[cfg(test)]
+mod nano_prefix_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires LMX_NEMOCHONK_REFERENCE_GGUF"]
+    fn committed_prefix_matches_fresh_logits_and_recovers() {
+        let path = PathBuf::from(std::env::var_os("LMX_NEMOCHONK_REFERENCE_GGUF").unwrap());
+        let context = 16;
+        // The synthetic fixture has a raw Tekken vocabulary. Exercise the same
+        // token-level turn loop that receives the rendered chat prompt.
+        let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&path).unwrap()).unwrap();
+        let mut nano = NanoEngine {
+            path: path.clone(), context,
+            sequence: std::sync::Mutex::new(NanoSequence {
+                session: NanoSession::Cpu(crate::nemochonk::Session::open(&path, context).unwrap()),
+                committed: None,
+            }),
+            device: None, stops: Vec::new(), think_start: u32::MAX, think_end: u32::MAX - 1,
+        };
+        let cancel = AtomicBool::new(false);
+        let params = GenParams { temp: 0.0, ..GenParams::for_effort(Effort::Low, 1) };
+        let fresh_logits = |ids: &[u32]| {
+            let mut session = crate::nemochonk::Session::open(&path, context).unwrap();
+            let mut logits = Vec::new();
+            for &id in ids {
+                logits = session.step(id).unwrap();
+            }
+            logits
+        };
+        let check_prefix = |nano: &NanoEngine, ids: &[u32]| {
+            let sequence = nano.sequence.lock().unwrap();
+            let prefix = sequence.committed.as_ref().unwrap();
+            assert_eq!(prefix.ids, ids);
+            assert_eq!(prefix.logits, fresh_logits(ids));
+            model::argmax(&prefix.logits)
+        };
+        let run = |nano: &NanoEngine, ids: &[u32], max_tokens, reused| {
+            let mut starts = Vec::new();
+            let params = GenParams { max_tokens, ..params.clone() };
+            let (turn, _) = nano_turn_ids(nano, &tok, ids, &params, &cancel, |event| {
+                if let NanoEvent::Start { prompt, reused } = event {
+                    starts.push((prompt, reused));
+                }
+            }).unwrap();
+            assert!(!turn.cancelled);
+            assert_eq!(starts, [(ids.len(), reused)]);
+            assert_eq!(turn.reused, reused);
+            assert_eq!(done_json(&turn, turn.n, turn.secs, turn.ttft_ms).num_of("prefilled_tokens"), Some(reused as f64));
+            turn
+        };
+
+        let prompt = [1, 259, 102];
+        let first_sample = model::argmax(&fresh_logits(&prompt));
+        assert_eq!(run(&nano, &prompt, 2, 0).n, 2);
+        let mut next = prompt.to_vec();
+        next.push(first_sample);
+        let last_sample = check_prefix(&nano, &next);
+        let reused = next.len();
+        // The first sample was consumed. The second was only emitted and
+        // must now be stepped along with the next prompt's remaining IDs.
+        next.extend([last_sample, 2, 103]);
+        assert_eq!(run(&nano, &next, 1, reused).n, 1);
+        let stop = check_prefix(&nano, &next);
+        nano.stops.push(stop);
+        assert_eq!(run(&nano, &next, 2, next.len()).n, 0);
+        check_prefix(&nano, &next);
+        nano.stops.clear();
+
+        // Shortened and edited prompts require a fresh recurrent state.
+        let shorter = &next[..next.len() - 1];
+        run(&nano, shorter, 1, 0);
+        check_prefix(&nano, shorter);
+        next[1] = 104;
+        run(&nano, &next, 1, 0);
+        check_prefix(&nano, &next);
+
+        let mut emitted = 0;
+        let longer_params = GenParams { max_tokens: 3, ..params.clone() };
+        let (turn, _) = nano_turn_ids(&nano, &tok, &next, &longer_params, &cancel, |event| {
+            if matches!(event, NanoEvent::Token { .. }) {
+                emitted += 1;
+                if emitted == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }).unwrap();
+        assert!(turn.cancelled);
+        assert_eq!(turn.n, 2);
+        assert!(nano.sequence.lock().unwrap().committed.is_none());
+        cancel.store(false, Ordering::Relaxed);
+        run(&nano, &next, 1, 0);
+        check_prefix(&nano, &next);
+
+        // A failed suffix step must not leave the previously committed
+        // prefix reusable. The same prompt can recover by resetting.
+        let mut invalid = next.clone();
+        invalid.extend([105, u32::MAX]);
+        assert!(nano_turn_ids(&nano, &tok, &invalid, &params, &cancel, |_| {}).is_err());
+        run(&nano, &next, 1, 0);
+        check_prefix(&nano, &next);
+        assert!(nano_turn_ids(&nano, &tok, &vec![1; context + 1], &params, &cancel, |_| {}).is_err());
+        run(&nano, &next, 1, 0);
+        check_prefix(&nano, &next);
+    }
 }
 
 pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_tokens: usize, effort: &str) -> Result<(), String> {
@@ -1019,7 +1164,7 @@ pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_to
     let params = GenParams::for_effort(effort, max_tokens);
     let backend = engine.nano_device().unwrap_or("CPU");
     let (turn, [gpu_calls, gpu_dispatches, cpu_calls]) = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
-        NanoEvent::Start(n) => eprintln!("NemoChonk {backend} prompt: {n} tokens"),
+        NanoEvent::Start { prompt, .. } => eprintln!("NemoChonk {backend} prompt: {prompt} tokens"),
         NanoEvent::Token { text, think, .. } => {
             if think {
                 eprint!("{text}");
@@ -1069,7 +1214,7 @@ pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, par
     let _perf = crate::os::perf_hold();
     if engine.is_nano() {
         let result = nano_turn(&engine, &messages, &params, &cancel, |event| match event {
-            NanoEvent::Start(n) => ipc::send(&Json::obj().set("type", "gen_start").set("id", &id).set("prompt_tokens", n).set("prefilled_tokens", 0)),
+            NanoEvent::Start { prompt, reused } => ipc::send(&Json::obj().set("type", "gen_start").set("id", &id).set("prompt_tokens", prompt).set("prefilled_tokens", reused)),
             NanoEvent::Token { text, think, think_done } => ipc::send(&Json::obj().set("type", "tokens").set("id", &id).set("text", text).set("count", 1).set("think", think).set("think_done", think_done)),
         });
         match result {
