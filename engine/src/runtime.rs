@@ -454,7 +454,11 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             return Err("NemoChonk GGUF is in another catalog model's folder".into());
         }
         let engine = open_nano(&path, &header, context)?;
-        ipc::log("info", "NemoChonk native CPU text model loaded");
+        if let Some(device) = engine.nano_device() {
+            ipc::log("info", format!("NemoChonk native hybrid Vulkan text model loaded on {device}"));
+        } else {
+            ipc::log("info", "NemoChonk native CPU text model loaded");
+        }
         return Ok((engine, used));
     }
     if id == crate::catalog::NANO_ID {
@@ -1070,9 +1074,11 @@ pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, par
         });
         match result {
             Ok((t, [gpu_calls, gpu_dispatches, cpu_calls])) => {
-                let stats = done_json(&t, t.n, t.secs, t.ttft_ms)
-                    .set("backend", engine.nano_backend()).set("device", engine.nano_device())
-                    .set("gpu_matvec_calls", gpu_calls).set("gpu_dispatches", gpu_dispatches).set("cpu_matvec_calls", cpu_calls);
+                let mut stats = done_json(&t, t.n, t.secs, t.ttft_ms).set("backend", engine.nano_backend());
+                if let Some(device) = engine.nano_device() {
+                    stats = stats.set("device", device).set("gpu_matvec_calls", gpu_calls)
+                        .set("gpu_dispatches", gpu_dispatches).set("cpu_matvec_calls", cpu_calls);
+                }
                 ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", stats));
             }
             Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
