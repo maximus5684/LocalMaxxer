@@ -200,6 +200,27 @@ impl<'a> Tensor<'a> {
         )
     }
 
+    /// Fast CPU fallback for a native packed routed plane, with no activation
+    /// requantization. Other weights and CPUs keep the reference path.
+    pub(crate) fn try_mul_packed_expert(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<bool, String> {
+        let dot = match self.ty {
+            10 => kernels::dot_nano_q2k,
+            39 => kernels::dot_nano_mxfp4,
+            _ => return Ok(false),
+        };
+        if !kernels::supports_nd_packed_experts() {
+            return Ok(false);
+        }
+        self.validate_mul(expert, x, out)?;
+        let bytes = self.plane_bytes(expert)?;
+        for (dst, row) in out.iter_mut().zip(bytes.chunks_exact(self.row_bytes)) {
+            // Admitted quantized rows match the activation width; AVX2/FMA
+            // support was checked above.
+            *dst = unsafe { dot(row, x) };
+        }
+        Ok(true)
+    }
+
     /// Matrix-vector multiplication for the chosen expert plane (0 for non-MoE).
     /// Exact reference: do not quantize the input activations for dot products.
     pub fn mul(&self, expert: usize, x: &[f32], out: &mut [f32]) -> Result<(), String> {
@@ -276,6 +297,39 @@ mod tests {
         assert_eq!(out, [7.0, 20.0]);
         assert!(tensor.mul(2, &[2.0, 3.0], &mut out).is_err());
         assert_eq!(out, [7.0, 20.0]);
+    }
+
+    #[test]
+    fn packed_expert_fallback_matches_dequantized_reference() {
+        if !crate::kernels::supports_nd_packed_experts() {
+            return;
+        }
+        for (ty, block_cols, block_bytes) in [(10, 256, 84), (39, 32, 17)] {
+            let cols = block_cols * 4;
+            let bytes: Vec<u8> = (0..6 * block_bytes * 4).map(|i| {
+                let offset = i % block_bytes;
+                if ty == 10 && offset >= 80 {
+                    [0x00, 0x2c, 0x00, 0x28][offset - 80]
+                } else if ty == 39 && offset == 0 {
+                    120 + (i / block_bytes % 10) as u8
+                } else {
+                    (i * 47 + 113 * (i / block_bytes) + 9) as u8
+                }
+            }).collect();
+            let info = gguf::TensorInfo { name: "blk.0.ffn_up_exps.weight".into(), ggml_type: ty, dims: vec![cols as u64, 3, 2], offset: 0, n_elements: 6 * cols as u64, n_bytes: bytes.len() as u64 };
+            let tensor = Tensor::new(&info, &bytes).unwrap();
+            let input: Vec<f32> = (0..cols).map(|i| ((i * 23 % 61) as f32 - 27.) / 24.).collect();
+            for plane in 0..2 {
+                let mut expected = [0.; 3];
+                let mut actual = [f32::NAN; 3];
+                tensor.mul(plane, &input, &mut expected).unwrap();
+                assert!(tensor.try_mul_packed_expert(plane, &input, &mut actual).unwrap());
+                for (want, got) in expected.into_iter().zip(actual) {
+                    assert!((want - got).abs() <= 5e-5 * want.abs().max(1.), "ty={ty}, plane={plane}, {want} vs {got}");
+                }
+            }
+            assert!(tensor.try_mul_packed_expert(2, &input, &mut [0.; 3]).is_err());
+        }
     }
 
     #[test]

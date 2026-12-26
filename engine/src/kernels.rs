@@ -496,6 +496,59 @@ unsafe fn hsum(v: __m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
+pub(crate) fn supports_nd_packed_experts() -> bool {
+    has_avx2()
+}
+
+/// Native packed weights and F32 activations. The caller validates the tensor
+/// shape and AVX2/FMA before selecting this path. Only the reduction order
+/// changes compared to the scalar CPU reference.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_nano_q2k(row: &[u8], x: &[f32]) -> f32 {
+    let mask = _mm_set1_epi8(3);
+    let mut lo = _mm256_setzero_ps();
+    let mut hi = _mm256_setzero_ps();
+    for (b, x) in row.chunks_exact(84).zip(x.chunks_exact(256)) {
+        let d = quant::f16_to_f32(u16::from_le_bytes([b[80], b[81]]));
+        let dmin = quant::f16_to_f32(u16::from_le_bytes([b[82], b[83]]));
+        for (g, a) in x.chunks_exact(16).enumerate() {
+            let offset = 16 + (g / 8) * 32 + (g % 2) * 16;
+            let raw = _mm_loadu_si128(b.as_ptr().add(offset).cast());
+            let q = _mm_and_si128(_mm_srl_epi16(raw, _mm_cvtsi32_si128(((g / 2 % 4) * 2) as i32)), mask);
+            let scale = _mm256_set1_ps(d * (b[g] & 15) as f32);
+            let min = _mm256_set1_ps(dmin * (b[g] >> 4) as f32);
+            let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+            let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q)));
+            let w0 = _mm256_sub_ps(_mm256_mul_ps(q0, scale), min);
+            let w1 = _mm256_sub_ps(_mm256_mul_ps(q1, scale), min);
+            lo = _mm256_fmadd_ps(w0, _mm256_loadu_ps(a.as_ptr()), lo);
+            hi = _mm256_fmadd_ps(w1, _mm256_loadu_ps(a.as_ptr().add(8)), hi);
+        }
+    }
+    hsum(_mm256_add_ps(lo, hi))
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_nano_mxfp4(row: &[u8], x: &[f32]) -> f32 {
+    let lut = _mm_loadu_si128(quant::KVALUES_MXFP4.as_ptr().cast());
+    let mask = _mm_set1_epi8(15);
+    let mut lo = _mm256_setzero_ps();
+    let mut hi = _mm256_setzero_ps();
+    for (b, x) in row.chunks_exact(17).zip(x.chunks_exact(32)) {
+        let scale = _mm256_set1_ps(quant::e8m0_half(b[0]));
+        let raw = _mm_loadu_si128(b.as_ptr().add(1).cast());
+        let q0 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+        let q1 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), mask));
+        for (q, a) in [(q0, &x[..16]), (q1, &x[16..])] {
+            let w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), scale);
+            let w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q))), scale);
+            lo = _mm256_fmadd_ps(w0, _mm256_loadu_ps(a.as_ptr()), lo);
+            hi = _mm256_fmadd_ps(w1, _mm256_loadu_ps(a.as_ptr().add(8)), hi);
+        }
+    }
+    hsum(_mm256_add_ps(lo, hi))
+}
+
 #[inline]
 fn scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {

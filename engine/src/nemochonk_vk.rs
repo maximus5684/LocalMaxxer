@@ -206,6 +206,8 @@ pub(crate) struct Hybrid<D: ProjectionDevice> {
     device_calls: u64,
     cpu_calls: u64,
     resident_bytes: u64,
+    packed_cpu_calls: u64,
+    packed_cpu: bool,
 }
 
 impl<D: ProjectionDevice> Hybrid<D> {
@@ -217,6 +219,8 @@ impl<D: ProjectionDevice> Hybrid<D> {
             device_calls: 0,
             cpu_calls: 0,
             resident_bytes: 0,
+            packed_cpu_calls: 0,
+            packed_cpu: std::env::var_os("LMX_NANO_EXACT_CPU").is_none(),
         }
     }
 }
@@ -268,7 +272,11 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
                 entry.device_calls += 1;
             }
             Placement::Pending | Placement::Cpu { .. } => {
-                tensor.mul(plane, input, out)?;
+                if self.packed_cpu && routed(tensor.name()) && tensor.try_mul_packed_expert(plane, input, out)? {
+                    self.packed_cpu_calls += 1;
+                } else {
+                    tensor.mul(plane, input, out)?;
+                }
                 self.cpu_calls += 1;
                 entry.cpu_calls += 1;
             }
@@ -403,8 +411,8 @@ impl VulkanBackend {
         &self.device.gpu.name
     }
 
-    pub(crate) fn generation_counts(&self) -> [u64; 3] {
-        [self.device_calls, self.device.dispatches, self.cpu_calls]
+    pub(crate) fn generation_counts(&self) -> [u64; 4] {
+        [self.device_calls, self.device.dispatches, self.cpu_calls, self.packed_cpu_calls]
     }
 
     pub fn report(&self) -> Json {
@@ -504,6 +512,7 @@ impl<D: ProjectionDevice> Hybrid<D> {
             .set("placement_policy", "fixed_arena_second_use_routed_planes")
             .set("gpu_matvec_calls", self.device_calls)
             .set("cpu_matvec_calls", self.cpu_calls)
+            .set("packed_cpu_matvec_calls", self.packed_cpu_calls)
             .set("gpu_vocab_matvec_calls", gpu_vocab_calls)
             .set("cpu_vocab_matvec_calls", cpu_vocab_calls)
             .set("gpu_resident_planes", gpu_planes)

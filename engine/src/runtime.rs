@@ -105,8 +105,8 @@ impl NanoSession {
             Self::Vulkan(s, _) => s.reset(),
         }
     }
-    fn counts(&self) -> [u64; 3] {
-        match self { Self::Cpu(_) => [0; 3], Self::Vulkan(s, _) => s.backend().generation_counts() }
+    fn counts(&self) -> [u64; 4] {
+        match self { Self::Cpu(_) => [0; 4], Self::Vulkan(s, _) => s.backend().generation_counts() }
     }
 }
 
@@ -946,7 +946,7 @@ enum NanoEvent<'a> {
     Token { text: &'a str, think: bool, think_done: bool },
 }
 
-fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
+fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, cancel: &AtomicBool, emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 4]), String> {
     let EngineFamily::Nano(nano) = &engine.family else { return Err("NemoChonk engine expected".into()) };
     if params.effort == Effort::Off {
         return Err("NemoChonk requires Low, High or Max reasoning; Off is unsupported".into());
@@ -955,7 +955,7 @@ fn nano_turn(engine: &Engine, messages: &[ChatMessage], params: &GenParams, canc
     nano_turn_ids(nano, &engine.tok, &ids, params, cancel, emit)
 }
 
-fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 3]), String> {
+fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], params: &GenParams, cancel: &AtomicBool, mut emit: impl FnMut(NanoEvent<'_>)) -> Result<(Turn, [u64; 4]), String> {
     let mut sequence = nano.sequence.lock().map_err(|_| "NemoChonk session lock is poisoned; unload and reload the model")?;
     // Only publish a prefix again after an uninterrupted, successful turn.
     // A failed step may have modified some layers without advancing position.
@@ -967,14 +967,14 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
     let room = nano.context - ids.len();
     let max_tokens = params.max_tokens.min(room);
     let before = session.counts();
-    let delta = |after: [u64; 3]| std::array::from_fn(|i| after[i] - before[i]);
+    let delta = |after: [u64; 4]| std::array::from_fn(|i| after[i] - before[i]);
     let start = Instant::now();
     let mut turn = Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: cancel.load(Ordering::Relaxed), full: false, prompt: ids.len(), reused: 0, ttft_ms: 0.0, secs: 0.0 };
     if turn.cancelled || max_tokens == 0 {
         emit(NanoEvent::Start { prompt: ids.len(), reused: 0 });
         turn.cancelled |= cancel.load(Ordering::Relaxed);
         turn.full = !turn.cancelled && room == 0 && params.max_tokens > 0;
-        return Ok((turn, [0; 3]));
+        return Ok((turn, [0; 4]));
     }
     // The live recurrent state cannot be rewound. Compare the complete
     // consumed prefix against the re-tokenized prompt, including delimiters.
@@ -1163,7 +1163,7 @@ pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_to
     let engine = open_nano(path, header, context)?;
     let params = GenParams::for_effort(effort, max_tokens);
     let backend = engine.nano_device().unwrap_or("CPU");
-    let (turn, [gpu_calls, gpu_dispatches, cpu_calls]) = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
+    let (turn, [gpu_calls, gpu_dispatches, cpu_calls, packed_cpu_calls]) = nano_turn(&engine, &[ChatMessage::new("user", message)], &params, &AtomicBool::new(false), |event| match event {
         NanoEvent::Start { prompt, .. } => eprintln!("NemoChonk {backend} prompt: {prompt} tokens"),
         NanoEvent::Token { text, think, .. } => {
             if think {
@@ -1175,7 +1175,7 @@ pub fn generate_nano_cli(path: &Path, header: &gguf::Gguf, message: &str, max_to
         }
     })?;
     if engine.nano_device().is_some() {
-        eprintln!("\nNemoChonk Vulkan: {gpu_dispatches} dispatches, {gpu_calls} GPU matvecs, {cpu_calls} CPU matvecs");
+        eprintln!("\nNemoChonk Vulkan: {gpu_dispatches} dispatches, {gpu_calls} GPU matvecs, {cpu_calls} CPU matvecs ({packed_cpu_calls} packed)");
     }
     eprintln!("\ngenerated {} tokens in {:.1}s ({backend})", turn.n, turn.secs);
     Ok(())
@@ -1218,11 +1218,12 @@ pub fn generate(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, par
             NanoEvent::Token { text, think, think_done } => ipc::send(&Json::obj().set("type", "tokens").set("id", &id).set("text", text).set("count", 1).set("think", think).set("think_done", think_done)),
         });
         match result {
-            Ok((t, [gpu_calls, gpu_dispatches, cpu_calls])) => {
+            Ok((t, [gpu_calls, gpu_dispatches, cpu_calls, packed_cpu_calls])) => {
                 let mut stats = done_json(&t, t.n, t.secs, t.ttft_ms).set("backend", engine.nano_backend());
                 if let Some(device) = engine.nano_device() {
                     stats = stats.set("device", device).set("gpu_matvec_calls", gpu_calls)
-                        .set("gpu_dispatches", gpu_dispatches).set("cpu_matvec_calls", cpu_calls);
+                        .set("gpu_dispatches", gpu_dispatches).set("cpu_matvec_calls", cpu_calls)
+                        .set("packed_cpu_matvec_calls", packed_cpu_calls);
                 }
                 ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", stats));
             }
