@@ -462,6 +462,23 @@ def verify_caps(cg, expect_vram):
     return maxfile
 
 
+def check_running_caps(cg, child):
+    try:
+        verify_caps(cg, VRAM)
+    except FileNotFoundError:
+        if cg.exists():
+            raise
+        # systemd can retire the scope just before Docker's attach client
+        # returns. Only a bounded, observed attach exit allows the caller
+        # to move on to its normal Docker status and receipt verification.
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError('Candidate cgroup disappeared before attach exited') from exc
+        return False
+    return True
+
+
 def candidate_cgroup(docker, cid, name, gid, backend='vulkan'):
     info = docker.inspect(cid, name)
     devices = [{'PathOnHost': str(RENDER), 'PathInContainer': str(RENDER), 'CgroupPermissions': 'rw'}]
@@ -608,7 +625,8 @@ def run_trial(args, root):
                     require(quiet() == before[0], 'Inference service state changed')
                     require(docker.container_gpu_state(exclude=(cid, cap_id)) == builders,
                             'GPU-capable container inventory changed during trial')
-                    verify_caps(cg, VRAM)
+                    if not check_running_caps(cg, child):
+                        break
                     journal_since = check_journal(journal_since)
                     last_checks = time.monotonic()
                 time.sleep(0.25)
