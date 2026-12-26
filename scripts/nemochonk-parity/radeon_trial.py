@@ -36,6 +36,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -305,20 +306,25 @@ def diagnostic(workload=SYNTHETIC, backend='vulkan'):
     return [*args, *map(str, workload.tokens)]
 
 
-def candidate_args(name, trial_id, root, libs, loader, gid, workload=SYNTHETIC, backend='vulkan'):
+def candidate_args(name, trial_id, root, libs, loader, gid, workload=SYNTHETIC, backend='vulkan', chat=False):
+    model_mount = (bind(root / 'fixture.gguf', '/models/nemochonk-nano-95b-a7b/ggml-org-Q2_K/NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf')
+                   if chat else bind(root / 'fixture.gguf', '/trial/fixture.gguf'))
+    chat_env = ['LMX_MODELS=/models', f'LMX_NANO_VULKAN_BYTES={workload.budget}', 'LMX_NANO_VULKAN_DEVICE=0'] if chat else []
+    invocation = ['/trial/candidate', 'serve'] if chat else diagnostic(workload, backend)
     return [*common(name, trial_id), '--user', f'{os.getuid()}:{os.getgid()}', '--group-add', str(gid),
+            *(['--interactive'] if chat else []),
             *(['--device=/dev/dri/renderD128:/dev/dri/renderD128:rw'] if backend == 'vulkan' else []), '--memory', str(RAM),
             '--memory-swap', str(RAM), '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777',
             '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp', '--env', 'XDG_CONFIG_HOME=/tmp',
             '--env', 'TMPDIR=/tmp', '--env', 'VK_DRIVER_FILES=/trial/radeon.json',
             '--env', 'VK_ICD_FILENAMES=/trial/radeon.json', '--env', 'DRI_PRIME=pci-0000_03_00_0!',
-            *bind(root / 'candidate', '/trial/candidate'), *bind(root / 'fixture.gguf', '/trial/fixture.gguf'),
+            *bind(root / 'candidate', '/trial/candidate'), *model_mount,
             *bind(root / 'radeon.json', '/trial/radeon.json'), *bind(root / 'gate', '/gate'),
             *bind(libs, '/trial-libs'), *bind(loader, '/trial-loader'),
             *bind(Path('/usr/share/libdrm/amdgpu.ids'), '/usr/share/libdrm/amdgpu.ids'),
             '--entrypoint=/bin/sh', IMAGE, '-ec', GATED, 'gate', str(workload.time_limit), '/usr/bin/env',
-            'LD_LIBRARY_PATH=/trial-libs', 'LMX_THREADS=2', *(['LMX_CPU=1'] if backend == 'cpu' else []),
-            '/trial-loader', '--library-path', '/trial-libs', *diagnostic(workload, backend)]
+            'LD_LIBRARY_PATH=/trial-libs', 'LMX_THREADS=2', *(['LMX_CPU=1'] if backend == 'cpu' else []), *chat_env,
+            '/trial-loader', '--library-path', '/trial-libs', *invocation]
 
 
 def helper_args(name, trial_id, maxfile):
@@ -510,17 +516,20 @@ def access_evidence(docker, lock):
 def run_trial(args, root):
     workload = WORKLOADS[args.workload]
     backend = args.backend
+    chat = args.chat
     trial_id = uuid.uuid4().hex
     name = f'nemochonk-radeon-{trial_id}'
     helper = name + '-cap'
     (root / 'gate').mkdir(mode=0o700)
     result = {'status': 'failed', 'trial_id': trial_id, 'binary_sha256': args.binary_sha256,
               'fixture_sha256': args.fixture_sha256, 'image': IMAGE, 'pci': PCI, 'render': str(RENDER),
-              'diagnostic': diagnostic(workload, backend), 'directory': str(root),
-              'workload': args.workload, 'backend': backend}
+              'diagnostic': ['/trial/candidate', 'serve'] if chat else diagnostic(workload, backend),
+              'directory': str(root), 'workload': args.workload, 'backend': backend, 'chat': chat}
     docker = LocalDocker(root, trial_id)
     before = None
     child = None
+    driver = None
+    driver_errors = []
     journal_since = time.time()
     try:
         before = (quiet(), desktop())
@@ -532,11 +541,13 @@ def run_trial(args, root):
         require((quiet(), desktop()) == before and docker.container_gpu_state() == builders,
                 'Host workload changed while staging')
         result['post_stage_headroom'] = headroom(39, 13)
-        cid = docker.create(name, candidate_args(name, trial_id, root, libs, loader, gid, workload, backend))
+        cid = docker.create(name, candidate_args(name, trial_id, root, libs, loader, gid, workload, backend, chat))
         result['candidate_container'] = cid
-        with (root / 'candidate.json').open('xb', buffering=0) as out, (root / 'stderr.log').open('xb', buffering=0) as err:
-            child = subprocess.Popen([*docker.argv, 'start', '-a', cid], env=docker.env,
-                                     stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        output = root / ('candidate.frames' if chat else 'candidate.json')
+        with output.open('xb', buffering=0) as out, (root / 'stderr.log').open('xb', buffering=0) as err:
+            child = subprocess.Popen([*docker.argv, 'start', '-ai' if chat else '-a', cid], env=docker.env,
+                                     stdin=subprocess.PIPE if chat else subprocess.DEVNULL,
+                                     stdout=out, stderr=err, start_new_session=True)
             # Bound the local attach output as well as the daemon's rotated log.
             resource.prlimit(child.pid, resource.RLIMIT_FSIZE, (workload.output_limit, workload.output_limit))
             cg = CGROUP / f'docker-{cid}.scope'
@@ -567,10 +578,24 @@ def run_trial(args, root):
             journal_since = check_journal(journal_since)
             (root / 'gate' / 'go').touch(exist_ok=False)
             result['gate_released'] = True
+            if chat:
+                from nano_live_chat import exercise
+
+                def exercise_ipc():
+                    try:
+                        exercise(child, output, root / 'chat.json')
+                    except Exception as exc:
+                        driver_errors.append(f'{type(exc).__name__}: {exc}')
+                    finally:
+                        child.stdin.close()
+
+                driver = threading.Thread(target=exercise_ipc, daemon=True)
+                driver.start()
             deadline = time.monotonic() + workload.time_limit + 5
             last_checks = time.monotonic()
             minimum = result['gate_headroom'].copy()
             while True:
+                require(not driver_errors, f'IPC validation failed: {driver_errors}')
                 require(time.monotonic() < deadline, 'Candidate exceeded wall-clock limit')
                 sample = headroom(8, 1.75)
                 minimum = {key: min(minimum[key], sample[key]) for key in minimum}
@@ -588,6 +613,9 @@ def run_trial(args, root):
                     last_checks = time.monotonic()
                 time.sleep(0.25)
             result['min_headroom'] = minimum
+            if driver is not None:
+                driver.join(timeout=2)
+                require(not driver.is_alive() and not driver_errors, f'IPC driver did not finish cleanly: {driver_errors}')
             state = docker.inspect(cid, name)['State']
             result['container_exit'] = state['ExitCode']
             require(child.returncode == 0 and state['ExitCode'] == 0 and not state['Running']
@@ -599,7 +627,8 @@ def run_trial(args, root):
             matches = re.findall(rf'^{marker} ([0-9]+)$', logs, re.M)
             require(len(matches) == 1 and int(matches[0]) > 0, f'Missing/invalid {marker}')
             result[key] = int(matches[0])
-        validate_logits(root / 'candidate.json', workload, backend)
+        if not chat:
+            validate_logits(root / 'candidate.json', workload, backend)
         result['status'] = 'passed'
     except Exception as exc:
         result['failure'] = str(exc)
@@ -660,9 +689,12 @@ def main():
     parser.add_argument('--icd', type=Path)
     parser.add_argument('--workload', choices=WORKLOADS, default='synthetic')
     parser.add_argument('--backend', choices=('cpu', 'vulkan'), default='vulkan')
+    parser.add_argument('--chat', action='store_true', help='Exercise full-Q2_K Vulkan through framed IPC')
     parser.add_argument('--check-access', action='store_true', help='Observe access without launching a trial')
     args = parser.parse_args()
     if not args.check_access:
+        if args.chat and (args.backend, args.workload) != ('vulkan', 'full-q2k'):
+            parser.error('--chat requires the full-q2k Vulkan workload')
         if args.backend == 'cpu' and args.workload != 'full-q2k':
             parser.error('--backend cpu is the matched full-q2k baseline only')
         for key in ('binary', 'binary_sha256', 'fixture', 'fixture_sha256', 'library_dir', 'loader', 'icd'):
