@@ -1,6 +1,6 @@
 //! Vulkan projection backend for the native Nano graph. Recurrent state,
 //! attention, routing, normalization and residual updates stay on the CPU.
-//! A session owns one fixed weight arena and admits routed planes on first use.
+//! A session owns one fixed weight arena and admits routed planes on second use.
 
 use crate::gpu::{self, Gpu, GpuWeight};
 use crate::json::Json;
@@ -152,16 +152,20 @@ impl Plan {
         }
     }
 
-    fn admit(&mut self, tensor: &Tensor<'_>) -> Result<u64, &'static str> {
+    // None defers an eligible routed plane until it has completed a CPU call.
+    fn admit(&mut self, tensor: &Tensor<'_>, seen: bool) -> Result<Option<u64>, &'static str> {
         let bytes = plane_cost(tensor).ok_or("unsupported_format_or_shape")?;
         if routed(tensor.name()) {
             if bytes > self.expert_remaining {
                 return Err("expert_budget");
             }
+            if !seen {
+                return Ok(None);
+            }
             self.expert_remaining -= bytes;
-            Ok(bytes)
+            Ok(Some(bytes))
         } else if tensor.planes() == 1 && self.core.contains(tensor.name()) {
-            Ok(bytes)
+            Ok(Some(bytes))
         } else {
             Err("core_budget")
         }
@@ -183,6 +187,7 @@ pub(crate) trait ProjectionDevice {
 }
 
 enum Placement<W> {
+    Pending,
     Device { weight: W, bytes: u64 },
     Cpu { reason: &'static str },
 }
@@ -190,7 +195,8 @@ enum Placement<W> {
 struct Plane<W> {
     placement: Placement<W>,
     source_type: u32,
-    calls: u64,
+    device_calls: u64,
+    cpu_calls: u64,
 }
 
 pub(crate) struct Hybrid<D: ProjectionDevice> {
@@ -225,29 +231,28 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
     ) -> Result<(), String> {
         tensor.validate_mul(plane, input, out)?;
         let key = (tensor.name().to_owned(), plane);
-        let entry = match self.planes.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let placement = match self.plan.admit(tensor) {
-                    Ok(bytes) => {
-                        if bytes > self.plan.arena_bytes - self.resident_bytes {
-                            return Err(
-                                "NemoChonk Vulkan placement exceeded fixed arena capacity".into()
-                            );
-                        }
-                        let weight = self.device.upload(tensor, plane)?;
-                        self.resident_bytes += bytes;
-                        Placement::Device { weight, bytes }
+        let entry = self.planes.entry(key).or_insert_with(|| Plane {
+            placement: Placement::Pending,
+            source_type: tensor.ty(),
+            device_calls: 0,
+            cpu_calls: 0,
+        });
+        if matches!(entry.placement, Placement::Pending) {
+            entry.placement = match self.plan.admit(tensor, entry.cpu_calls > 0) {
+                Ok(Some(bytes)) => {
+                    if bytes > self.plan.arena_bytes - self.resident_bytes {
+                        return Err(
+                            "NemoChonk Vulkan placement exceeded fixed arena capacity".into()
+                        );
                     }
-                    Err(reason) => Placement::Cpu { reason },
-                };
-                entry.insert(Plane {
-                    placement,
-                    source_type: tensor.ty(),
-                    calls: 0,
-                })
-            }
-        };
+                    let weight = self.device.upload(tensor, plane)?;
+                    self.resident_bytes += bytes;
+                    Placement::Device { weight, bytes }
+                }
+                Ok(None) => Placement::Pending,
+                Err(reason) => Placement::Cpu { reason },
+            };
+        }
         match &entry.placement {
             Placement::Device { weight, .. } => {
                 self.device
@@ -260,13 +265,14 @@ impl<D: ProjectionDevice> MatVec for Hybrid<D> {
                     ));
                 }
                 self.device_calls += 1;
+                entry.device_calls += 1;
             }
-            Placement::Cpu { .. } => {
+            Placement::Pending | Placement::Cpu { .. } => {
                 tensor.mul(plane, input, out)?;
                 self.cpu_calls += 1;
+                entry.cpu_calls += 1;
             }
         }
-        entry.calls += 1;
         Ok(())
     }
 }
@@ -402,6 +408,40 @@ impl VulkanBackend {
     }
 
     pub fn report(&self) -> Json {
+        let completed = self.has_device_work();
+        let backend = if completed {
+            "nemochonk_vulkan_hybrid"
+        } else if self.cpu_calls > 0 {
+            "nemochonk_cpu_matvec_only"
+        } else {
+            "nemochonk_vulkan_pending"
+        };
+        self.placement_report(
+            Json::obj()
+                .set("backend", backend)
+                .set("gpu_work_completed", completed)
+                .set("device", &self.device.gpu.name)
+                .set("device_index", self.device.index)
+                .set("budget_bytes", self.device.budget)
+                .set(
+                    "memory_budget_scope",
+                    "explicit_vk_device_memory_including_staging_and_scratch",
+                )
+                .set(
+                    "allocated_vulkan_memory_bytes",
+                    self.device.gpu.allocated_bytes(),
+                )
+                .set("gpu_dispatches", self.device.dispatches),
+        )
+    }
+
+    fn has_device_work(&self) -> bool {
+        self.device_calls > 0 && self.device.dispatches > 0
+    }
+}
+
+impl<D: ProjectionDevice> Hybrid<D> {
+    fn placement_report(&self, report: Json) -> Json {
         let mut gpu_expert_calls = 0;
         let mut cpu_expert_calls = 0;
         let mut gpu_expert_planes = 0;
@@ -412,20 +452,26 @@ impl VulkanBackend {
         let mut placements = Vec::new();
         for ((name, plane), entry) in &self.planes {
             let source = crate::gguf::type_info(entry.source_type).map_or("unknown", |t| t.0);
+            if routed(name) {
+                gpu_expert_calls += entry.device_calls;
+                cpu_expert_calls += entry.cpu_calls;
+            }
+            if name == "output.weight" {
+                gpu_vocab_calls += entry.device_calls;
+                cpu_vocab_calls += entry.cpu_calls;
+            }
             let mut item = Json::obj()
                 .set("tensor", name)
                 .set("plane", *plane)
                 .set("source_format", source)
-                .set("matvec_calls", entry.calls);
+                .set("matvec_calls", entry.device_calls + entry.cpu_calls)
+                .set("gpu_matvec_calls", entry.device_calls)
+                .set("cpu_matvec_calls", entry.cpu_calls);
             match &entry.placement {
                 Placement::Device { bytes, .. } => {
                     gpu_planes += 1;
                     if routed(name) {
-                        gpu_expert_calls += entry.calls;
                         gpu_expert_planes += 1;
-                    }
-                    if name == "output.weight" {
-                        gpu_vocab_calls += entry.calls;
                     }
                     item = item
                         .set("placement", "vulkan")
@@ -439,46 +485,24 @@ impl VulkanBackend {
                             },
                         );
                 }
-                Placement::Cpu { reason } => {
+                Placement::Pending | Placement::Cpu { .. } => {
                     if routed(name) {
-                        cpu_expert_calls += entry.calls;
                         cpu_expert_planes += 1;
                     }
-                    if name == "output.weight" {
-                        cpu_vocab_calls += entry.calls;
-                    }
-                    item = item.set("placement", "cpu_native").set("reason", *reason);
+                    let reason = match &entry.placement {
+                        Placement::Cpu { reason } => *reason,
+                        _ => "expert_first_touch",
+                    };
+                    item = item.set("placement", "cpu_native").set("reason", reason);
                 }
             }
             placements.push(item);
         }
-        let completed = self.has_device_work();
-        let backend = if completed {
-            "nemochonk_vulkan_hybrid"
-        } else if self.cpu_calls > 0 {
-            "nemochonk_cpu_matvec_only"
-        } else {
-            "nemochonk_vulkan_pending"
-        };
-        Json::obj()
-            .set("backend", backend)
-            .set("gpu_work_completed", completed)
-            .set("device", &self.device.gpu.name)
-            .set("device_index", self.device.index)
-            .set("budget_bytes", self.device.budget)
-            .set(
-                "memory_budget_scope",
-                "explicit_vk_device_memory_including_staging_and_scratch",
-            )
-            .set(
-                "allocated_vulkan_memory_bytes",
-                self.device.gpu.allocated_bytes(),
-            )
+        report
             .set("weight_arena_bytes", self.plan.arena_bytes)
             .set("resident_weight_bytes", self.resident_bytes)
-            .set("placement_policy", "fixed_arena_first_use_routed_planes")
+            .set("placement_policy", "fixed_arena_second_use_routed_planes")
             .set("gpu_matvec_calls", self.device_calls)
-            .set("gpu_dispatches", self.device.dispatches)
             .set("cpu_matvec_calls", self.cpu_calls)
             .set("gpu_vocab_matvec_calls", gpu_vocab_calls)
             .set("cpu_vocab_matvec_calls", cpu_vocab_calls)
@@ -489,10 +513,6 @@ impl VulkanBackend {
             .set("cpu_native_routed_matvec_calls", cpu_expert_calls)
             .set("requantized_gpu_planes", 0)
             .set("placements", placements)
-    }
-
-    fn has_device_work(&self) -> bool {
-        self.device_calls > 0 && self.device.dispatches > 0
     }
 }
 
@@ -615,7 +635,8 @@ mod tests {
     }
 
     #[test]
-    fn fixed_budget_reuses_hot_planes_and_falls_back_to_native_experts() {
+    fn fixed_budget_admits_second_touch_before_earlier_cold_planes() {
+        let head_info = info("output.weight", 0, 2, 2, 1);
         let info = info("blk.0.ffn_up_exps.weight", 0, 2, 2, 3);
         let values = [1.0f32, 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.];
         let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -646,21 +667,68 @@ mod tests {
         let input = [2.0, -1.0];
         let mut out = [0.0; 2];
         let mut expected = [0.0; 2];
-        // Plane 1 is the first selected expert. Other planes must continue
-        // to use their own native rows even after repeated selections.
-        for plane in [1, 2, 1, 0, 2, 1] {
+
+        // Core projections still upload on their very first call.
+        let head = Tensor::new(&head_info, &bytes[..16]).unwrap();
+        backend.mul(&head, 0, &input, &mut out).unwrap();
+        assert_eq!(backend.device.uploads, vec![(head_info.name.clone(), 0)]);
+
+        // First touches consume no expert space. Plane 1 is a one-off; the
+        // second selection of plane 2 wins the slot, ahead of planes 1 and 0.
+        for plane in [1, 0, 2] {
+            tensor.mul(plane, &input, &mut expected).unwrap();
+            backend.mul(&tensor, plane, &input, &mut out).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(backend.resident_bytes, 256);
+            assert_eq!(backend.plan.expert_remaining, 256);
+            assert_eq!(backend.device.uploads.len(), 1);
+        }
+        let report = backend.placement_report(Json::obj());
+        assert_eq!(report.num_of("gpu_routed_planes"), Some(0.0));
+        assert_eq!(report.num_of("cpu_native_routed_matvec_calls"), Some(3.0));
+
+        for plane in [2, 0, 2, 0, 2, 2] {
             tensor.mul(plane, &input, &mut expected).unwrap();
             backend.mul(&tensor, plane, &input, &mut out).unwrap();
             assert_eq!(out, expected);
         }
-        assert_eq!(backend.device.uploads, vec![(info.name.clone(), 1)]);
-        assert_eq!(backend.device.calls, 3);
-        assert_eq!(backend.device_calls, 3);
-        assert_eq!(backend.cpu_calls, 3);
-        assert_eq!(backend.resident_bytes, 256);
+        assert_eq!(
+            backend.device.uploads,
+            vec![(head_info.name, 0), (info.name.clone(), 2)]
+        );
+        assert_eq!(backend.device.calls, 5);
+        assert_eq!(backend.device_calls, 5);
+        assert_eq!(backend.cpu_calls, 5);
+        assert_eq!(backend.resident_bytes, 512);
         assert_eq!(backend.plan.expert_remaining, 0);
         assert!(backend.mul(&tensor, 3, &input, &mut out).is_err());
-        assert_eq!(backend.planes.len(), 3);
+        assert_eq!(backend.planes.len(), 4);
+
+        let report = backend.placement_report(Json::obj());
+        assert_eq!(report.num_of("gpu_vocab_matvec_calls"), Some(1.0));
+        assert_eq!(report.num_of("gpu_routed_planes"), Some(1.0));
+        assert_eq!(report.num_of("cpu_native_routed_planes"), Some(2.0));
+        assert_eq!(report.num_of("gpu_routed_matvec_calls"), Some(4.0));
+        assert_eq!(report.num_of("cpu_native_routed_matvec_calls"), Some(5.0));
+        let placements = report.get("placements").unwrap().as_arr().unwrap();
+        let hot = placements
+            .iter()
+            .find(|item| item.num_of("plane") == Some(2.0))
+            .unwrap();
+        assert_eq!(hot.str_of("placement"), Some("vulkan"));
+        assert_eq!(hot.num_of("matvec_calls"), Some(5.0));
+        assert_eq!(hot.num_of("cpu_matvec_calls"), Some(1.0));
+        assert_eq!(hot.num_of("gpu_matvec_calls"), Some(4.0));
+        assert!(matches!(
+            backend.planes[&(info.name.clone(), 1)].placement,
+            Placement::Pending
+        ));
+        assert!(matches!(
+            backend.planes[&(info.name.clone(), 0)].placement,
+            Placement::Cpu {
+                reason: "expert_budget"
+            }
+        ));
 
         let mut cold = Hybrid::new(CpuDevice::default(), Plan::new(&candidates, 0));
         cold.mul(&tensor, 1, &input, &mut out).unwrap();
@@ -678,13 +746,16 @@ mod tests {
             },
             Plan::new(&candidates, 1024),
         );
+        failed.mul(&tensor, 1, &input, &mut out).unwrap();
+        assert_eq!(failed.plan.expert_remaining, 256);
         assert_eq!(
             failed.mul(&tensor, 1, &input, &mut out).unwrap_err(),
             "injected upload failure"
         );
         assert_eq!(failed.device_calls, 0);
-        assert_eq!(failed.cpu_calls, 0);
-        assert!(failed.planes.is_empty());
+        assert_eq!(failed.cpu_calls, 1);
+        assert_eq!(failed.resident_bytes, 0);
+        assert!(failed.device.uploads.is_empty());
     }
 
     #[test]
@@ -712,14 +783,14 @@ mod tests {
             }];
             let mut backend = Hybrid::new(CpuDevice::default(), Plan::new(&candidates, 256));
             let input = vec![1.0; cols as usize];
-            for (plane, value) in expected.into_iter().enumerate() {
+            for plane in [0, 1, 1, 0] {
                 let mut out = [0.0];
                 backend.mul(&tensor, plane, &input, &mut out).unwrap();
-                assert_eq!(out, [value]);
+                assert_eq!(out, [expected[plane]]);
             }
-            assert_eq!(backend.device.uploads, vec![(info.name.clone(), 0)]);
+            assert_eq!(backend.device.uploads, vec![(info.name.clone(), 1)]);
             assert_eq!(backend.device_calls, 1);
-            assert_eq!(backend.cpu_calls, 1);
+            assert_eq!(backend.cpu_calls, 3);
             assert_eq!(backend.resident_bytes, 256);
         }
     }
@@ -757,13 +828,11 @@ mod tests {
             backend.resident_bytes <= backend.plan.arena_bytes && backend.plan.arena_bytes <= cap
         );
         assert!(backend.planes.iter().any(|((name, _), entry)| routed(name)
-            && entry.calls > 1
+            && entry.device_calls > 0
+            && entry.cpu_calls == 1
             && matches!(entry.placement, Placement::Device { .. })));
-        assert!(backend
-            .planes
-            .iter()
-            .any(|((name, _), entry)| routed(name)
-                && matches!(entry.placement, Placement::Cpu { .. })));
+        assert!(backend.planes.iter().any(|((name, _), entry)| routed(name)
+            && matches!(entry.placement, Placement::Pending | Placement::Cpu { .. })));
         for name in [
             "output.weight",
             "blk.0.ssm_beta.weight",
