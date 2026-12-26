@@ -31,10 +31,73 @@ struct NanoEngine {
     path: PathBuf,
     context: usize,
     sequence: std::sync::Mutex<NanoSequence>,
+    #[cfg(target_os = "linux")]
+    prefill_advice: Option<NanoPrefillAdvice>,
     device: Option<String>,
     stops: Vec<u32>,
     think_start: u32,
     think_end: u32,
+}
+
+#[cfg(target_os = "linux")]
+struct NanoPrefillAdvice {
+    map: crate::os::MappedFile,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[cfg(target_os = "linux")]
+impl NanoPrefillAdvice {
+    fn ranges(header: &gguf::Gguf) -> Option<Vec<std::ops::Range<usize>>> {
+        // The catalog Nano GGUF is a single file. Do not plan partial coverage
+        // of a split model from one shard's header.
+        if !header.complete || header.u64("split.count").unwrap_or(1) > 1
+            || header.path.file_name()?.to_str()?.contains("-of-") {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        for info in &header.tensors {
+            let Some((block, suffix)) = info.name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else { continue };
+            if !block.bytes().all(|b| b.is_ascii_digit()) || block.is_empty()
+                || !matches!(suffix, "ffn_up_exps.weight" | "ffn_down_exps.weight")
+                || !matches!(info.ggml_type, 10 | 39) || info.dims.len() != 3 {
+                continue;
+            }
+            // Bound VMA splitting and syscall count; the catalog model has 40 blocks.
+            if ranges.len() == 128 { return None; }
+            let start = header.data_offset.checked_add(info.offset)?;
+            let end = start.checked_add(info.n_bytes)?;
+            if start == end || end > header.file_len { return None; }
+            ranges.push(usize::try_from(start).ok()?..usize::try_from(end).ok()?);
+        }
+        (!ranges.is_empty()).then_some(ranges)
+    }
+
+    fn open_vulkan(
+        header: &gguf::Gguf,
+        open: impl FnOnce() -> Result<crate::nemochonk_vk::VulkanSession, String>,
+    ) -> Result<(crate::nemochonk_vk::VulkanSession, Option<Self>), String> {
+        if std::env::var_os("LMX_NANO_EXPERT_MADV_RANDOM").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return Ok((open()?, None));
+        }
+        let skipped = |reason: &str| {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "nano_prefill_madv_random status=skipped reason={reason}");
+        };
+        if std::env::var_os("LMX_NANO_EXACT_CPU").is_some() || !crate::kernels::supports_nd_packed_experts() {
+            skipped("packed_cpu_unavailable");
+            return Ok((open()?, None));
+        }
+        let Some(ranges) = Self::ranges(header) else {
+            skipped("no_supported_range_plan");
+            return Ok((open()?, None));
+        };
+        let (session, map) = crate::os::capture_mapping(&header.path, open);
+        let session = session?;
+        let advice = map.filter(|map| u64::try_from(map.bytes().len()).ok() == Some(header.file_len))
+            .map(|map| Self { map, ranges });
+        if advice.is_none() { skipped("weight_mapping_unavailable"); }
+        Ok((session, advice))
+    }
 }
 
 enum NanoSession {
@@ -559,10 +622,20 @@ fn open_nano(path: &Path, header: &gguf::Gguf, context: usize) -> Result<Engine,
         }
     }
     stops.extend(["[EOT]", "[END_OF_TURN]", "<|eot_id|>"].iter().filter_map(|s| tok.special(s)));
+    #[cfg(target_os = "linux")]
+    let mut prefill_advice = None;
     let (session, device) = match nano_vulkan_config()? {
         Some((index, budget)) => {
             let lease = NanoVulkanLease::take()?;
-            let session = crate::nemochonk_vk::open(path, context, index, budget, &[])?;
+            let open = || crate::nemochonk_vk::open(path, context, index, budget, &[]);
+            #[cfg(target_os = "linux")]
+            let session = {
+                let (session, advice) = NanoPrefillAdvice::open_vulkan(header, open)?;
+                prefill_advice = advice;
+                session
+            };
+            #[cfg(not(target_os = "linux"))]
+            let session = open()?;
             let device = session.backend().device_label().to_owned();
             (NanoSession::Vulkan(session, lease), Some(device))
         }
@@ -572,6 +645,8 @@ fn open_nano(path: &Path, header: &gguf::Gguf, context: usize) -> Result<Engine,
         return Err("NemoChonk tokenizer and model vocabulary sizes differ".into());
     }
     let family = EngineFamily::Nano(NanoEngine {
+        #[cfg(target_os = "linux")]
+        prefill_advice,
         path: path.to_path_buf(), context, sequence: std::sync::Mutex::new(NanoSequence { session, committed: None }), device, stops, think_start, think_end,
     });
     Ok(Engine { family, tok, turbo: false })
@@ -984,12 +1059,21 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
     if turn.reused == 0 {
         session.reset(&nano.path, nano.context)?;
     }
-    for &t in &ids[turn.reused..] {
-        if cancel.load(Ordering::Relaxed) {
-            turn.cancelled = true;
-            return Ok((turn, delta(session.counts())));
+    let uncached = &ids[turn.reused..];
+    {
+        // The sequence lock excludes decode and other turns while the VMA
+        // policy differs from normal. Restore before sampling, even on error.
+        #[cfg(target_os = "linux")]
+        let _advice = nano.prefill_advice.as_ref()
+            .filter(|_| !uncached.is_empty() && !cancel.load(Ordering::Relaxed))
+            .map(|a| a.map.random_access_ranges(&a.ranges));
+        for &t in uncached {
+            if cancel.load(Ordering::Relaxed) {
+                turn.cancelled = true;
+                return Ok((turn, delta(session.counts())));
+            }
+            prefix.step(session, t)?;
         }
-        prefix.step(session, t)?;
     }
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let first = Instant::now();
@@ -1049,6 +1133,29 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
 mod nano_prefix_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefill_range_plan_selects_only_packed_routed_weights() {
+        let tensor = |name: &str, ggml_type, offset, n_bytes| gguf::TensorInfo {
+            name: name.into(), dims: vec![256, 2, 2], ggml_type, offset, n_elements: 1024, n_bytes,
+        };
+        let mut header = gguf::Gguf {
+            path: "nano.gguf".into(), version: 3, kv: Vec::new(), data_offset: 4096, file_len: 32768, complete: true,
+            tensors: vec![
+                tensor("blk.0.ffn_up_exps.weight", 39, 0, 544),
+                tensor("blk.0.ffn_down_exps.weight", 10, 1024, 336),
+                tensor("blk.0.ffn_up_shexp.weight", 39, 2048, 544),
+                tensor("blk.1.ffn_up_exps.weight", 0, 4096, 4096),
+            ],
+        };
+        assert_eq!(NanoPrefillAdvice::ranges(&header), Some(vec![4096..4640, 5120..5456]));
+        header.path = "nano-00001-of-00002.gguf".into();
+        assert!(NanoPrefillAdvice::ranges(&header).is_none());
+        header.path = "nano.gguf".into();
+        header.tensors[1].offset = header.file_len;
+        assert!(NanoPrefillAdvice::ranges(&header).is_none());
+    }
+
     #[test]
     #[ignore = "requires LMX_NEMOCHONK_REFERENCE_GGUF"]
     fn committed_prefix_matches_fresh_logits_and_recovers() {
@@ -1058,6 +1165,8 @@ mod nano_prefix_tests {
         // token-level turn loop that receives the rendered chat prompt.
         let tok = tokenizer::Tokenizer::from_gguf(&gguf::Gguf::open(&path).unwrap()).unwrap();
         let mut nano = NanoEngine {
+            #[cfg(target_os = "linux")]
+            prefill_advice: None,
             path: path.clone(), context,
             sequence: std::sync::Mutex::new(NanoSequence {
                 session: NanoSession::Cpu(crate::nemochonk::Session::open(&path, context).unwrap()),

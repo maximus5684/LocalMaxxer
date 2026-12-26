@@ -36,14 +36,48 @@ const SC_PAGESIZE: c_int = 29;
 #[cfg(not(target_os = "macos"))]
 const SC_PAGESIZE: c_int = 30;
 
-pub struct MappedFile {
+pub struct MappedFile(std::sync::Arc<Mapping>);
+
+struct Mapping {
     base: *const u8,
     len: usize,
     _file: std::fs::File,
 }
 
-unsafe impl Send for MappedFile {}
-unsafe impl Sync for MappedFile {}
+// The underlying file mapping is read-only, and is unmapped only after the
+// last owner (including any prefill advice handle) drops it.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+#[cfg(target_os = "linux")]
+struct MappingCapture {
+    path: std::path::PathBuf,
+    mapped: Option<MappedFile>,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static MAPPING_CAPTURE: std::cell::RefCell<Option<MappingCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Share the mapping opened synchronously by the caller, not a second VMA.
+#[cfg(target_os = "linux")]
+pub fn capture_mapping<T>(path: &std::path::Path, open: impl FnOnce() -> T) -> (T, Option<MappedFile>) {
+    if MAPPING_CAPTURE.with(|slot| slot.borrow().is_some()) {
+        return (open(), None);
+    }
+    struct ClearCapture;
+    impl Drop for ClearCapture {
+        fn drop(&mut self) { MAPPING_CAPTURE.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+    MAPPING_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = Some(MappingCapture { path: path.to_owned(), mapped: None });
+    });
+    let _clear = ClearCapture;
+    let result = open();
+    let mapped = MAPPING_CAPTURE.with(|slot| slot.borrow_mut().take().and_then(|c| c.mapped));
+    (result, mapped)
+}
 
 impl MappedFile {
     pub fn open(path: &std::path::Path) -> Result<MappedFile, String> {
@@ -57,17 +91,130 @@ impl MappedFile {
         if base.is_null() || base as isize == -1 {
             return Err(format!("cannot map {}", path.display()));
         }
-        Ok(MappedFile { base: base as *const u8, len, _file: file })
+        let mapped = MappedFile(std::sync::Arc::new(Mapping { base: base as *const u8, len, _file: file }));
+        #[cfg(target_os = "linux")]
+        MAPPING_CAPTURE.with(|slot| {
+            if let Some(capture) = slot.borrow_mut().as_mut().filter(|c| c.path == path && c.mapped.is_none()) {
+                capture.mapped = Some(MappedFile(std::sync::Arc::clone(&mapped.0)));
+            }
+        });
+        Ok(mapped)
     }
 
     pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.base, self.len) }
+        unsafe { std::slice::from_raw_parts(self.0.base, self.0.len) }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn random_access_ranges<'a>(&'a self, ranges: &'a [std::ops::Range<usize>]) -> RandomAccessGuard<'a> {
+        let mut guard = RandomAccessGuard { map: self, ranges, pg: page(), attempted: 0, applied: 0, bytes: 0 };
+        for range in ranges {
+            let Some(range) = guard.whole_pages(range) else { continue };
+            guard.attempted += 1;
+            if guard.advise(&range, MADV_RANDOM) {
+                guard.applied += 1;
+                guard.bytes = guard.bytes.saturating_add(range.len());
+            }
+        }
+        guard
     }
 }
 
-impl Drop for MappedFile {
+impl Drop for Mapping {
     fn drop(&mut self) {
         unsafe { munmap(self.base as *mut c_void, self.len) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct RandomAccessGuard<'a> {
+    map: &'a MappedFile,
+    ranges: &'a [std::ops::Range<usize>],
+    pg: usize,
+    attempted: usize,
+    applied: usize,
+    bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl RandomAccessGuard<'_> {
+    fn whole_pages(&self, range: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if range.end > self.map.0.len || range.is_empty() {
+            return None;
+        }
+        // Do not change the policy on pages shared with unselected tensors.
+        let start = range.start.checked_next_multiple_of(self.pg)?;
+        let end = range.end / self.pg * self.pg;
+        (start < end).then_some(start..end)
+    }
+
+    fn advise(&self, range: &std::ops::Range<usize>, advice: c_int) -> bool {
+        // The mapping is held for the entire guard lifetime; whole_pages
+        // validated aligned, fully mapped endpoints without reading the data.
+        (unsafe { madvise(self.map.0.base.add(range.start) as *mut c_void, range.len(), advice) }) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RandomAccessGuard<'_> {
+    fn drop(&mut self) {
+        use std::io::Write;
+        const MADV_NORMAL: c_int = 0;
+        // Restore even a range for which the kernel returned an error: a hint
+        // spanning multiple VMAs can have been applied only in part.
+        let restore_failed = self.ranges.iter().filter_map(|r| self.whole_pages(r))
+            .filter(|r| !self.advise(r, MADV_NORMAL)).count();
+        let _ = writeln!(std::io::stderr().lock(),
+            "nano_prefill_madv_random planned_ranges={} attempted_ranges={} applied_ranges={} advised_bytes={} restore_failed_ranges={restore_failed}",
+            self.ranges.len(), self.attempted, self.applied, self.bytes);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mmap_advice_tests {
+    use super::*;
+
+    #[test]
+    fn random_advice_only_covers_whole_target_pages_and_restores_normal() {
+        let pg = page();
+        let path = std::env::temp_dir().join(format!("lmx-mmap-advice-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        // Unlink immediately: the already-open temp file remains available via procfs.
+        std::fs::remove_file(path).unwrap();
+        file.set_len((5 * pg) as u64).unwrap();
+        use std::os::fd::AsRawFd;
+        let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let proc_path = std::path::Path::new(&proc_path);
+        let (map, captured) = capture_mapping(proc_path, || MappedFile::open(proc_path));
+        let map = map.unwrap();
+        let captured = captured.unwrap();
+        assert_eq!(captured.bytes().as_ptr(), map.bytes().as_ptr());
+        let is_random = |offset| {
+            let addr = map.bytes().as_ptr() as usize + offset;
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for line in smaps.lines() {
+                if let Some((lo, hi)) = line.split_whitespace().next().and_then(|s| s.split_once('-')) {
+                    if let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16)) {
+                        inside = (lo..hi).contains(&addr);
+                    }
+                }
+                if let Some(flags) = line.strip_prefix("VmFlags:").filter(|_| inside) {
+                    return flags.split_whitespace().any(|f| f == "rr");
+                }
+            }
+            panic!("test mapping not found in smaps");
+        };
+        assert!(!is_random(pg));
+        {
+            let ranges = [1..(3 * pg - 1), (3 * pg)..(6 * pg)];
+            let _advice = captured.random_access_ranges(&ranges);
+            assert!(is_random(pg), "wholly covered page must get MADV_RANDOM");
+            assert!(!is_random(0), "leading shared page must not be advised");
+            assert!(!is_random(2 * pg), "trailing shared page must not be advised");
+            assert!(!is_random(3 * pg), "out-of-bounds range must not be advised");
+        }
+        assert!(!is_random(pg), "dropping the prefill guard must restore advice");
     }
 }
 
