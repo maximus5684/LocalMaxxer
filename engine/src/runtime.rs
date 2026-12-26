@@ -54,8 +54,10 @@ struct NanoPrefix {
 }
 
 impl NanoPrefix {
-    fn step(&mut self, session: &mut NanoSession, token: u32) -> Result<(), String> {
-        self.logits = session.step(token)?;
+    fn step(&mut self, session: &mut NanoSession, token: u32, want_logits: bool) -> Result<(), String> {
+        if let Some(logits) = session.step(token, want_logits)? {
+            self.logits = logits;
+        }
         self.ids.push(token);
         Ok(())
     }
@@ -93,8 +95,8 @@ impl NanoSession {
     fn n_vocab(&self) -> usize {
         match self { Self::Cpu(s) => s.n_vocab(), Self::Vulkan(s, _) => s.n_vocab() }
     }
-    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
-        match self { Self::Cpu(s) => s.step(token), Self::Vulkan(s, _) => s.step(token) }
+    fn step(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        match self { Self::Cpu(s) => s.step_with_logits(token, want_logits), Self::Vulkan(s, _) => s.step_with_logits(token, want_logits) }
     }
     fn reset(&mut self, path: &Path, context: usize) -> Result<(), String> {
         match self {
@@ -984,12 +986,13 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
     if turn.reused == 0 {
         session.reset(&nano.path, nano.context)?;
     }
-    for &t in &ids[turn.reused..] {
+    let suffix = &ids[turn.reused..];
+    for (i, &t) in suffix.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             turn.cancelled = true;
             return Ok((turn, delta(session.counts())));
         }
-        prefix.step(session, t)?;
+        prefix.step(session, t, i + 1 == suffix.len())?;
     }
     turn.ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
     let first = Instant::now();
@@ -1032,7 +1035,7 @@ fn nano_turn_ids(nano: &NanoEngine, tok: &tokenizer::Tokenizer, ids: &[u32], par
         if turn.n < max_tokens && !cancel.load(Ordering::Relaxed) {
             // Stop tokens and the last emitted token at the generation limit
             // are not consumed by the session. Record only successful steps.
-            prefix.step(session, t)?;
+            prefix.step(session, t, true)?;
         }
     }
     turn.cancelled |= cancel.load(Ordering::Relaxed);
